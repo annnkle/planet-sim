@@ -1,0 +1,109 @@
+import pygame
+
+
+class Slider:
+    """A draggable horizontal slider over [min_val, max_val]. Placeholder UI -- no physics wired in."""
+
+    TRACK_COLOR = (90, 90, 90)
+    HANDLE_COLOR = (230, 230, 230)
+    HANDLE_RADIUS = 7
+
+    def __init__(self, rect: pygame.Rect, min_val: float, max_val: float, value: float, label: str):
+        self.rect = rect  # the horizontal track
+        self.min_val = min_val
+        self.max_val = max_val
+        self.value = value
+        self.label = label
+        self.dragging = False
+        self.visible = True  # when False, ignored by handle_event/draw -- lets a caller show/hide per mode
+
+    def _value_from_x(self, x: int) -> float:
+        frac = (x - self.rect.left) / self.rect.width
+        frac = min(1.0, max(0.0, frac))
+        return self.min_val + frac * (self.max_val - self.min_val)
+
+    def _handle_x(self) -> int:
+        frac = (self.value - self.min_val) / (self.max_val - self.min_val)
+        return int(self.rect.left + frac * self.rect.width)
+
+    def handle_event(self, event: pygame.event.Event) -> bool:
+        """Returns True if the value changed this event."""
+        if not self.visible:
+            return False
+        handle_pos = (self._handle_x(), self.rect.centery)
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            near_handle = (event.pos[0] - handle_pos[0]) ** 2 + (event.pos[1] - handle_pos[1]) ** 2
+            on_track = self.rect.collidepoint(event.pos)
+            if near_handle <= (self.HANDLE_RADIUS * 2) ** 2 or on_track:
+                self.dragging = True
+                self.value = self._value_from_x(event.pos[0])
+                return True
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            self.dragging = False
+        elif event.type == pygame.MOUSEMOTION and self.dragging:
+            self.value = self._value_from_x(event.pos[0])
+            return True
+        return False
+
+    def draw(self, surface: pygame.Surface, font: pygame.font.Font) -> None:
+        if not self.visible:
+            return
+        pygame.draw.line(surface, self.TRACK_COLOR, self.rect.midleft, self.rect.midright, 3)
+        pygame.draw.circle(surface, self.HANDLE_COLOR, (self._handle_x(), self.rect.centery), self.HANDLE_RADIUS)
+
+        label_surf = font.render(self.label, True, (255, 255, 255))
+        surface.blit(label_surf, (self.rect.left, self.rect.top - 18))
+
+        value_surf = font.render(f"{self.value:.1f}", True, (255, 255, 255))
+        surface.blit(value_surf, (self.rect.left, self.rect.bottom + 4))
+
+
+class ButtonGroup:
+    """A vertical stack of buttons where exactly one option is active at a time (radio-button style)."""
+
+    BG_COLOR = (60, 60, 66)
+    ACTIVE_COLOR = (90, 140, 200)
+    BORDER_COLOR = (120, 120, 130)
+    TEXT_COLOR = (255, 255, 255)
+    BUTTON_H = 26
+    GAP = 6
+
+    def __init__(self, rect_top_left: tuple, width: int, label: str, options: list, active: str):
+        self.label = label
+        self.options = options
+        self.active = active
+        self.visible = True  # when False, ignored by handle_event/draw -- lets a caller show/hide per mode
+        x, y = rect_top_left
+        self.rects = {}
+        for i, opt in enumerate(options):
+            self.rects[opt] = pygame.Rect(x, y + i * (self.BUTTON_H + self.GAP), width, self.BUTTON_H)
+
+    @property
+    def height(self) -> int:
+        return len(self.options) * (self.BUTTON_H + self.GAP) - self.GAP
+
+    def handle_event(self, event: pygame.event.Event) -> bool:
+        """Returns True if the active option changed this event."""
+        if not self.visible:
+            return False
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            for opt, rect in self.rects.items():
+                if rect.collidepoint(event.pos):
+                    changed = opt != self.active
+                    self.active = opt
+                    return changed
+        return False
+
+    def draw(self, surface: pygame.Surface, font: pygame.font.Font) -> None:
+        if not self.visible:
+            return
+        first_rect = next(iter(self.rects.values()))
+        label_surf = font.render(self.label, True, self.TEXT_COLOR)
+        surface.blit(label_surf, (first_rect.left, first_rect.top - 18))
+
+        for opt, rect in self.rects.items():
+            color = self.ACTIVE_COLOR if opt == self.active else self.BG_COLOR
+            pygame.draw.rect(surface, color, rect, border_radius=4)
+            pygame.draw.rect(surface, self.BORDER_COLOR, rect, width=1, border_radius=4)
+            text_surf = font.render(opt, True, self.TEXT_COLOR)
+            surface.blit(text_surf, text_surf.get_rect(center=rect.center))

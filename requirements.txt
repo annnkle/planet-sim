@@ -1,0 +1,7 @@
+numpy
+matplotlib
+pygame
+PyOpenGL
+PyOpenGL_accelerate
+global-land-mask
+netCDF4

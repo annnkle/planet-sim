@@ -1,0 +1,311 @@
+from typing import Optional
+
+import numpy as np
+import pygame
+from OpenGL.GL import (
+    GL_BLEND,
+    GL_CLAMP_TO_EDGE,
+    GL_COLOR_BUFFER_BIT,
+    GL_DEPTH_BUFFER_BIT,
+    GL_DEPTH_TEST,
+    GL_LINEAR,
+    GL_MODELVIEW,
+    GL_ONE_MINUS_SRC_ALPHA,
+    GL_PROJECTION,
+    GL_QUAD_STRIP,
+    GL_QUADS,
+    GL_RGB,
+    GL_RGBA,
+    GL_SRC_ALPHA,
+    GL_TEXTURE_2D,
+    GL_TEXTURE_MAG_FILTER,
+    GL_TEXTURE_MIN_FILTER,
+    GL_TEXTURE_WRAP_S,
+    GL_TEXTURE_WRAP_T,
+    GL_UNPACK_ALIGNMENT,
+    GL_UNSIGNED_BYTE,
+    glBegin,
+    glBindTexture,
+    glBlendFunc,
+    glClear,
+    glClearColor,
+    glDisable,
+    glEnable,
+    glEnd,
+    glGenTextures,
+    glLoadIdentity,
+    glMatrixMode,
+    glPixelStorei,
+    glPopMatrix,
+    glPushMatrix,
+    glRotatef,
+    glTexCoord2f,
+    glTexImage2D,
+    glTexParameteri,
+    glTranslatef,
+    glVertex2f,
+    glVertex3f,
+    glViewport,
+)
+from OpenGL.GLU import gluOrtho2D, gluPerspective
+
+from .grid import Grid
+from .sphere_mesh import build_sphere_mesh
+from .ui import ButtonGroup, Slider
+
+
+def _build_lut(cmap_name: str, n: int = 256) -> np.ndarray:
+    import matplotlib.cm as cm
+
+    colors = cm.get_cmap(cmap_name)(np.linspace(0.0, 1.0, n))[:, :3]
+    return (colors * 255).astype(np.uint8)
+
+
+class GlobeViewer:
+    """Rotatable/tiltable 3D globe: one field, textured onto a lat/lon sphere. Drag with the left
+    mouse button (inside the 3D viewport) to orbit. Mesh resolution is independent of the field's
+    array resolution -- the sphere can stay coarse (cheap to draw in immediate-mode GL) while the
+    texture stays full-res.
+
+    An optional control panel is drawn to the right of the globe. It's built as a normal 2D pygame
+    Surface (reusing Slider, which draws with pygame.draw/font.render) then uploaded as a texture
+    and composited over the 3D scene with an orthographic pass -- an OpenGL-flagged display surface
+    doesn't support blit()/pygame.draw directly, so 2D UI has to go through a texture like this.
+    """
+
+    PANEL_BG_COLOR = (35, 35, 40, 255)
+    PANEL_PADDING = 20
+    SLIDER_ROW_H = 50
+
+    def __init__(
+        self,
+        grid: Grid,
+        window_size=(900, 700),
+        cmap: str = "inferno",
+        vmin=None,
+        vmax=None,
+        land_mask: Optional[np.ndarray] = None,
+        lat_segments: int = 44,
+        lon_segments: int = 88,
+        radius: float = 2.0,
+        panel_width: int = 0,
+    ):
+        pygame.init()
+        self.viewport_w, self.viewport_h = window_size
+        self.panel_width = panel_width
+        total_w = self.viewport_w + panel_width
+        pygame.display.set_mode((total_w, self.viewport_h), pygame.DOUBLEBUF | pygame.OPENGL)
+        pygame.display.set_caption("planet_sim - globe")
+
+        self.grid = grid
+        self.lut = _build_lut(cmap)
+        self.vmin = vmin
+        self.vmax = vmax
+        self.land_mask = land_mask
+        self.yaw = 0.0
+        self.pitch = 20.0
+        self.dragging = False
+        self.last_mouse = (0, 0)
+        self.clock = pygame.time.Clock()
+        self.radius = radius
+        self.font = pygame.font.SysFont(None, 18)
+        self.sliders: dict[str, Slider] = {}
+        self.button_groups: dict[str, ButtonGroup] = {}
+        self._panel_y = self.PANEL_PADDING  # shared layout cursor, so widgets stack in insertion order
+
+        glEnable(GL_DEPTH_TEST)
+        glEnable(GL_TEXTURE_2D)
+        glClearColor(0.05, 0.05, 0.08, 1.0)
+
+        glMatrixMode(GL_PROJECTION)
+        glLoadIdentity()
+        gluPerspective(45, self.viewport_w / self.viewport_h, 0.1, 50.0)
+        glMatrixMode(GL_MODELVIEW)
+
+        self._vertices, self._tex_coords = build_sphere_mesh(lat_segments, lon_segments, radius)
+        self.texture_id = glGenTextures(1)
+        self.panel_texture_id = glGenTextures(1) if panel_width else None
+
+    def add_slider(self, name: str, min_val: float, max_val: float, value: float, label: str) -> Slider:
+        """Placeholder control panel widget -- reads self.sliders[name].value, wires to no physics.
+        Rect is in panel-local pixel coordinates (0,0 = panel's top-left), not window coordinates."""
+        track_w = self.panel_width - 2 * self.PANEL_PADDING
+        x = self.PANEL_PADDING
+        y = self._panel_y + 24
+        slider = Slider(pygame.Rect(x, y, track_w, 4), min_val, max_val, value, label)
+        self.sliders[name] = slider
+        self._panel_y = y + self.SLIDER_ROW_H - 24
+        return slider
+
+    def add_button_group(self, name: str, options: list, active: str, label: str) -> ButtonGroup:
+        """Radio-button-style layer/mode switcher -- reads self.button_groups[name].active.
+        Rect is in panel-local pixel coordinates (0,0 = panel's top-left), not window coordinates."""
+        track_w = self.panel_width - 2 * self.PANEL_PADDING
+        x = self.PANEL_PADDING
+        y = self._panel_y + 24
+        group = ButtonGroup((x, y), track_w, label, options, active)
+        self.button_groups[name] = group
+        self._panel_y = y + group.height + 20
+        return group
+
+    NO_DATA_COLOR = (90, 90, 90)
+
+    def set_cmap(self, cmap: str) -> None:
+        """Swap the colormap used to render fields, e.g. when switching to a different data layer."""
+        self.lut = _build_lut(cmap)
+
+    def _field_to_rgb(self, field: np.ndarray) -> np.ndarray:
+        missing = np.isnan(field)
+        vmin = self.vmin if self.vmin is not None else float(np.nanmin(field))
+        vmax = self.vmax if self.vmax is not None else float(np.nanmax(field))
+        span = vmax - vmin if vmax > vmin else 1.0
+        safe_field = np.where(missing, vmin, field)  # placeholder value, overwritten by mask below
+        idx = np.clip((safe_field - vmin) / span * (len(self.lut) - 1), 0, len(self.lut) - 1).astype(np.intp)
+        rgb = self.lut[idx]  # (H, W, 3)
+        rgb = rgb.copy()
+        rgb[missing] = self.NO_DATA_COLOR
+        if self.land_mask is not None:
+            rgb = rgb.copy()
+            tint = np.array([0, 40, 0], dtype=np.int16)
+            rgb[self.land_mask] = np.clip(rgb[self.land_mask].astype(np.int16) + tint, 0, 255).astype(np.uint8)
+        return np.concatenate([rgb, rgb[:, :1]], axis=1)  # repeat first column so the seam UV matches
+
+    def _update_texture(self, field: np.ndarray) -> None:
+        rgb = self._field_to_rgb(field)
+        h, w, _ = rgb.shape
+        glBindTexture(GL_TEXTURE_2D, self.texture_id)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)  # row width (w*3 bytes) isn't 4-byte aligned; avoid row tearing
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, np.ascontiguousarray(rgb))
+
+    def _draw_globe(self) -> None:
+        glViewport(0, 0, self.viewport_w, self.viewport_h)
+        glMatrixMode(GL_MODELVIEW)
+        glLoadIdentity()
+        glTranslatef(0.0, 0.0, -6.0)
+        glRotatef(self.pitch, 1, 0, 0)
+        glRotatef(self.yaw, 0, 1, 0)
+
+        glEnable(GL_DEPTH_TEST)
+        glBindTexture(GL_TEXTURE_2D, self.texture_id)
+        rows, cols, _ = self._vertices.shape
+        for i in range(rows - 1):
+            glBegin(GL_QUAD_STRIP)
+            for j in range(cols):
+                for r in (i, i + 1):
+                    glTexCoord2f(*self._tex_coords[r, j])
+                    glVertex3f(*self._vertices[r, j])
+            glEnd()
+
+    def _draw_panel(self) -> None:
+        panel_surf = pygame.Surface((self.panel_width, self.viewport_h), pygame.SRCALPHA)
+        panel_surf.fill(self.PANEL_BG_COLOR)
+        for slider in self.sliders.values():
+            slider.draw(panel_surf, self.font)
+        for group in self.button_groups.values():
+            group.draw(panel_surf, self.font)
+        # flipped=True: GL texture row 0 is the bottom texel, pygame surface row 0 is the top pixel
+        tex_data = pygame.image.tostring(panel_surf, "RGBA", True)
+
+        glBindTexture(GL_TEXTURE_2D, self.panel_texture_id)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexImage2D(
+            GL_TEXTURE_2D, 0, GL_RGBA, self.panel_width, self.viewport_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_data
+        )
+
+        total_w = self.viewport_w + self.panel_width
+        glViewport(0, 0, total_w, self.viewport_h)
+        glMatrixMode(GL_PROJECTION)
+        glPushMatrix()
+        glLoadIdentity()
+        gluOrtho2D(0, total_w, 0, self.viewport_h)
+        glMatrixMode(GL_MODELVIEW)
+        glPushMatrix()
+        glLoadIdentity()
+
+        glDisable(GL_DEPTH_TEST)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+        x0, x1 = self.viewport_w, total_w
+        y0, y1 = 0, self.viewport_h
+        glBegin(GL_QUADS)
+        glTexCoord2f(0, 0)
+        glVertex2f(x0, y0)
+        glTexCoord2f(1, 0)
+        glVertex2f(x1, y0)
+        glTexCoord2f(1, 1)
+        glVertex2f(x1, y1)
+        glTexCoord2f(0, 1)
+        glVertex2f(x0, y1)
+        glEnd()
+
+        glDisable(GL_BLEND)
+        glMatrixMode(GL_PROJECTION)
+        glPopMatrix()
+        glMatrixMode(GL_MODELVIEW)
+        glPopMatrix()
+
+    def draw(self, field: np.ndarray) -> None:
+        self._update_texture(field)
+        total_w = self.viewport_w + self.panel_width
+        glViewport(0, 0, total_w, self.viewport_h)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+
+        self._draw_globe()
+        if self.panel_width:
+            self._draw_panel()
+
+        pygame.display.flip()
+
+    def poll_events(self) -> dict:
+        actions = {"quit": False}
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                actions["quit"] = True
+                continue
+            if event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_q):
+                actions["quit"] = True
+                continue
+
+            # Slider rects live in panel-local coords (x starts at PANEL_PADDING, e.g. 20), so a
+            # translated globe-area click lands at a large negative x and can't collide with one --
+            # safe to always forward every mouse event, letting Slider's own dragging flag decide.
+            if self.sliders or self.button_groups:
+                panel_event = self._translate_to_panel(event)
+                for slider in self.sliders.values():
+                    slider.handle_event(panel_event)
+                for group in self.button_groups.values():
+                    group.handle_event(panel_event)
+
+            # Only start orbiting on a press that lands inside the 3D viewport, not the panel.
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[0] < self.viewport_w:
+                self.dragging = True
+                self.last_mouse = event.pos
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                self.dragging = False
+            elif event.type == pygame.MOUSEMOTION and self.dragging:
+                dx = event.pos[0] - self.last_mouse[0]
+                dy = event.pos[1] - self.last_mouse[1]
+                self.yaw += dx * 0.4
+                self.pitch = max(-90.0, min(90.0, self.pitch + dy * 0.4))
+                self.last_mouse = event.pos
+        return actions
+
+    def _translate_to_panel(self, event: pygame.event.Event) -> pygame.event.Event:
+        """Slider rects are panel-local; shift window-space mouse events by the panel's x offset."""
+        if not hasattr(event, "pos"):
+            return event
+        x, y = event.pos
+        return pygame.event.Event(event.type, {**event.dict, "pos": (x - self.viewport_w, y)})
+
+    def tick(self, fps: int = 30) -> None:
+        self.clock.tick(fps)
+
+    def quit(self) -> None:
+        pygame.quit()
