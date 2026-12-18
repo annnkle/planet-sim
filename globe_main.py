@@ -8,13 +8,20 @@ Flip between them with the Mode buttons in the panel. A flat-map equivalent is p
 
 import numpy as np
 
-from sim.model import setup_world, step
+from sim.model import DAYS_PER_MONTH, MONTH_NAMES, SECONDS_PER_DAY, calendar, setup_world, step
 from reference_data.climate_data import BerkeleyEarthTemperature
 from planet_sim.grid import Grid
 from planet_sim.globe_viewer import GlobeViewer
 
 FPS = 30
-DT = 1.0  # arbitrary time unit per tick until the model defines real units
+# One tick (one frame) = one month of sim time, run as several sub-steps of step(). The sub-step
+# is limited by the day cycle (the sun has to move in small jumps), and by stability: with explicit
+# integration land needs dt * 4*sigma*T^3 / C < 2, i.e. dt under ~0.8 day at 288 K.
+# DAYS_PER_MONTH (from the model's calendar) is whole days, so every frame ends at the same time
+# of day and the snapshot doesn't strobe.
+SUBSTEPS_PER_DAY = 4  # 6 h sub-steps: the sun moves 90 deg of longitude per sub-step
+SUBSTEPS_PER_TICK = DAYS_PER_MONTH * SUBSTEPS_PER_DAY
+DT = SECONDS_PER_DAY / SUBSTEPS_PER_DAY  # seconds per sub-step
 MONTH = 7  # July snapshot; the dataset is monthly, real-data mode just fixes one month for now
 
 SIM_STYLE = ("inferno", 220.0, 310.0)
@@ -27,9 +34,25 @@ REAL_DATA_STYLE = {
 }
 
 
+def advance_month(grid, terrain, state) -> None:
+    """Run one tick (one month) of sub-steps and store state["temperature_day_mean"]: each tile's
+    temperature averaged over the month's last day, one sample after each of that day's sub-steps
+    (evenly spaced, 6 h apart). A single end-of-month snapshot is always the same UTC time, which
+    freezes half the planet at night; the day mean shows every tile on equal terms."""
+    day_sum = grid.new_field()
+    first_of_last_day = SUBSTEPS_PER_TICK - SUBSTEPS_PER_DAY
+    for k in range(SUBSTEPS_PER_TICK):
+        step(grid, terrain, state, DT)
+        if k >= first_of_last_day:
+            day_sum += state["temperature"]
+    state["temperature_day_mean"] = day_sum / SUBSTEPS_PER_DAY
+    state.tick += 1  # one tick = one month
+
+
 def tile_info(grid, terrain, state, cell, sim_mode, field, layer) -> list:
     """Panel lines describing the clicked tile. Type is static terrain; temperature is whatever
-    the globe is showing -- the sim's state in Kelvin, or the selected Berkeley Earth layer in C."""
+    the globe is showing -- the sim's day-mean temperature in Kelvin (plus the instantaneous value
+    at the end of the month), or the selected Berkeley Earth layer in C."""
     i, j = cell
     lat_lo, lat_hi, lon_lo, lon_hi = grid.cell_bounds(i, j)
     lines = [
@@ -38,7 +61,10 @@ def tile_info(grid, terrain, state, cell, sim_mode, field, layer) -> list:
         f"Type: {'land' if terrain.land_mask[i, j] else 'water'}",
     ]
     if sim_mode:
-        lines.append(f"Temperature: {state.cell(i, j, terrain).temperature:.1f} K")
+        c = state.cell(i, j, terrain)
+        if "temperature_day_mean" in state.fields:
+            lines.append(f"Temp (day mean): {c.temperature_day_mean:.1f} K")
+        lines.append(f"Temp (12:00 UTC): {c.temperature:.1f} K")
     else:
         value = field[i, j]
         label = "Temperature" if layer == "nominal" else f"Temp {layer}"
@@ -60,6 +86,9 @@ def main():
     irradiance_slider = viewer.add_slider(
         "irradiance", min_val=800.0, max_val=1800.0, value=state.params["irradiance"], label="Solar irradiance (W/m^2)"
     )
+    tilt_slider = viewer.add_slider(
+        "axial_tilt", min_val=20.0, max_val=25.0, value=state.params["axial_tilt_deg"], label="Axial tilt (deg)"
+    )
     year_slider = viewer.add_slider("year", min_val=be.year_min, max_val=be.year_max, value=be.year_max, label="Year")
     layer_group = viewer.add_button_group(
         "layer", options=["nominal", "anomaly", "baseline"], active="nominal", label="Layer"
@@ -78,20 +107,21 @@ def main():
 
         sim_mode = mode_group.active == "simulation"
         irradiance_slider.visible = sim_mode
+        tilt_slider.visible = sim_mode
         year_slider.visible = not sim_mode
         layer_group.visible = not sim_mode
 
         if sim_mode:
             state.params["irradiance"] = irradiance_slider.value
+            state.params["axial_tilt_deg"] = tilt_slider.value
             if shown_style != ("sim",):
                 cmap, vmin, vmax = SIM_STYLE
                 viewer.set_cmap(cmap)
                 viewer.vmin, viewer.vmax = vmin, vmax
                 shown_style = ("sim",)
 
-            step(grid, terrain, state, DT)
-            state.tick += 1
-            field = state["temperature"]
+            advance_month(grid, terrain, state)
+            field = state["temperature_day_mean"]
         else:
             layer = layer_group.active
             if shown_style != ("real", layer):
@@ -110,7 +140,9 @@ def main():
         if viewer.selected_cell is not None:
             hud_lines += tile_info(grid, terrain, state, viewer.selected_cell, sim_mode, field, layer_group.active)
         if sim_mode:
-            hud_lines.append(f"Tick: {state.tick}")
+            year, month, day = calendar(state)
+            hud_lines.append(f"Year {year}, {MONTH_NAMES[month]} {day}")
+            hud_lines.append(f"Sun over lat {state.params['subsolar_lat']:+.1f}")
         viewer.draw(field, hud_text="\n".join(hud_lines) or None)
         viewer.tick(FPS)
 
