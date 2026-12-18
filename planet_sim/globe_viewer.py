@@ -8,12 +8,17 @@ from OpenGL.GL import (
     GL_COLOR_BUFFER_BIT,
     GL_DEPTH_BUFFER_BIT,
     GL_DEPTH_TEST,
+    GL_LINE_LOOP,
     GL_LINEAR,
     GL_MODELVIEW,
+    GL_MODELVIEW_MATRIX,
+    GL_NEAREST,
     GL_ONE_MINUS_SRC_ALPHA,
     GL_PROJECTION,
+    GL_PROJECTION_MATRIX,
     GL_QUAD_STRIP,
     GL_QUADS,
+    GL_REPEAT,
     GL_RGB,
     GL_RGBA,
     GL_SRC_ALPHA,
@@ -29,10 +34,13 @@ from OpenGL.GL import (
     glBlendFunc,
     glClear,
     glClearColor,
+    glColor3f,
     glDisable,
     glEnable,
     glEnd,
     glGenTextures,
+    glGetDoublev,
+    glLineWidth,
     glLoadIdentity,
     glMatrixMode,
     glPixelStorei,
@@ -47,10 +55,10 @@ from OpenGL.GL import (
     glVertex3f,
     glViewport,
 )
-from OpenGL.GLU import gluOrtho2D, gluPerspective
+from OpenGL.GLU import gluOrtho2D, gluPerspective, gluUnProject
 
 from .grid import Grid
-from .sphere_mesh import build_sphere_mesh
+from .sphere_mesh import build_sphere_mesh, grid_tex_coords, latlon_to_point, point_to_latlon, ray_sphere_hit
 from .ui import ButtonGroup, Slider
 
 
@@ -76,6 +84,9 @@ class GlobeViewer:
     PANEL_BG_COLOR = (35, 35, 40, 255)
     PANEL_PADDING = 20
     SLIDER_ROW_H = 50
+    CLICK_SLOP_PX = 4  # max mouse travel between press and release that still counts as a click
+    TEXT_LINE_H = 18
+    HOVER_LIGHTEN = 0.5  # fraction of the way to white the tile under the cursor is drawn
 
     def __init__(
         self,
@@ -106,6 +117,11 @@ class GlobeViewer:
         self.pitch = 20.0
         self.dragging = False
         self.last_mouse = (0, 0)
+        self.press_pos = None  # where the current left-button press started, to tell clicks from drags
+        self.selected_cell = None  # (row, col) of the clicked tile, or None
+        self.hovered_cell = None  # (row, col) of the tile under the cursor, or None
+        self._globe_modelview = None
+        self._globe_projection = None
         self.clock = pygame.time.Clock()
         self.radius = radius
         self.font = pygame.font.SysFont(None, 18)
@@ -122,7 +138,8 @@ class GlobeViewer:
         gluPerspective(45, self.viewport_w / self.viewport_h, 0.1, 50.0)
         glMatrixMode(GL_MODELVIEW)
 
-        self._vertices, self._tex_coords = build_sphere_mesh(lat_segments, lon_segments, radius)
+        self._vertices, mesh_uv = build_sphere_mesh(lat_segments, lon_segments, radius)
+        self._tex_coords = grid_tex_coords(mesh_uv, grid.width, grid.height)
         self.texture_id = glGenTextures(1)
         self.panel_texture_id = glGenTextures(1) if panel_width else None
 
@@ -168,16 +185,23 @@ class GlobeViewer:
             rgb = rgb.copy()
             tint = np.array([0, 40, 0], dtype=np.int16)
             rgb[self.land_mask] = np.clip(rgb[self.land_mask].astype(np.int16) + tint, 0, 255).astype(np.uint8)
-        return np.concatenate([rgb, rgb[:, :1]], axis=1)  # repeat first column so the seam UV matches
+        if self.hovered_cell is not None:
+            # light up: blend the hovered texel toward white; with GL_NEAREST that's exactly its tile
+            i, j = self.hovered_cell
+            px = rgb[i, j].astype(float)
+            rgb[i, j] = (px + (255.0 - px) * self.HOVER_LIGHTEN).astype(np.uint8)
+        return rgb
 
     def _update_texture(self, field: np.ndarray) -> None:
         rgb = self._field_to_rgb(field)
         h, w, _ = rgb.shape
         glBindTexture(GL_TEXTURE_2D, self.texture_id)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        # REPEAT in u: longitude wraps, and grid_tex_coords pushes the seam just past u=1 onto column 0.
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        # NEAREST: one flat tile per grid cell, no blending between neighbors.
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1)  # row width (w*3 bytes) isn't 4-byte aligned; avoid row tearing
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, np.ascontiguousarray(rgb))
 
@@ -188,6 +212,10 @@ class GlobeViewer:
         glTranslatef(0.0, 0.0, -6.0)
         glRotatef(self.pitch, 1, 0, 0)
         glRotatef(self.yaw, 0, 1, 0)
+
+        # Kept for picking: exactly the matrices GL drew this frame's globe with.
+        self._globe_modelview = glGetDoublev(GL_MODELVIEW_MATRIX)
+        self._globe_projection = glGetDoublev(GL_PROJECTION_MATRIX)
 
         glEnable(GL_DEPTH_TEST)
         glBindTexture(GL_TEXTURE_2D, self.texture_id)
@@ -200,13 +228,65 @@ class GlobeViewer:
                     glVertex3f(*self._vertices[r, j])
             glEnd()
 
-    def _draw_panel(self) -> None:
+        if self.selected_cell is not None:
+            self._draw_cell_outline(*self.selected_cell)
+
+    SELECTION_COLOR = (1.0, 1.0, 0.2)
+    SELECTION_LIFT = 1.004  # draw the outline just above the surface so it isn't depth-fought
+
+    def _draw_cell_outline(self, row: int, col: int, steps: int = 4) -> None:
+        lat_lo, lat_hi, lon_lo, lon_hi = self.grid.cell_bounds(row, col)
+        lats = np.linspace(lat_lo, lat_hi, steps + 1)
+        lons = np.linspace(lon_lo, lon_hi, steps + 1)
+        # walk the cell boundary: south edge east, east edge north, north edge west, west edge south
+        path = (
+            [(lat_lo, lo) for lo in lons]
+            + [(la, lon_hi) for la in lats[1:]]
+            + [(lat_hi, lo) for lo in lons[::-1][1:]]
+            + [(la, lon_lo) for la in lats[::-1][1:-1]]
+        )
+        r = self.radius * self.SELECTION_LIFT
+        glDisable(GL_TEXTURE_2D)
+        glColor3f(*self.SELECTION_COLOR)
+        glLineWidth(2.0)
+        glBegin(GL_LINE_LOOP)
+        for la, lo in path:
+            glVertex3f(*latlon_to_point(la, lo, r))
+        glEnd()
+        glLineWidth(1.0)
+        glColor3f(1.0, 1.0, 1.0)  # textures are modulated by the current color; restore white
+        glEnable(GL_TEXTURE_2D)
+
+    def pick_cell(self, pos: tuple):
+        """(row, col) of the grid cell under window pixel pos, or None if the click misses the globe.
+        Unprojects the pixel at the near and far planes with last frame's globe matrices, giving a
+        model-space ray, then intersects it with the sphere."""
+        if self._globe_modelview is None:
+            return None
+        win_x = pos[0]
+        win_y = self.viewport_h - pos[1]  # pygame y runs down, GL window y runs up
+        viewport = (0, 0, self.viewport_w, self.viewport_h)
+        near = np.array(gluUnProject(win_x, win_y, 0.0, self._globe_modelview, self._globe_projection, viewport))
+        far = np.array(gluUnProject(win_x, win_y, 1.0, self._globe_modelview, self._globe_projection, viewport))
+        hit = ray_sphere_hit(near, far - near, self.radius)
+        if hit is None:
+            return None
+        return self.grid.cell_at(*point_to_latlon(hit))
+
+    def _draw_panel(self, hud_text: Optional[str] = None) -> None:
         panel_surf = pygame.Surface((self.panel_width, self.viewport_h), pygame.SRCALPHA)
         panel_surf.fill(self.PANEL_BG_COLOR)
         for slider in self.sliders.values():
             slider.draw(panel_surf, self.font)
         for group in self.button_groups.values():
             group.draw(panel_surf, self.font)
+        if hud_text:
+            # font.render can't do newlines: stack the lines up from the panel's bottom edge
+            lines = hud_text.split("\n")
+            y = self.viewport_h - 24 - (len(lines) - 1) * self.TEXT_LINE_H
+            for line in lines:
+                panel_surf.blit(self.font.render(line, True, (255, 255, 255)), (self.PANEL_PADDING, y))
+                y += self.TEXT_LINE_H
         # flipped=True: GL texture row 0 is the bottom texel, pygame surface row 0 is the top pixel
         tex_data = pygame.image.tostring(panel_surf, "RGBA", True)
 
@@ -251,7 +331,7 @@ class GlobeViewer:
         glMatrixMode(GL_MODELVIEW)
         glPopMatrix()
 
-    def draw(self, field: np.ndarray) -> None:
+    def draw(self, field: np.ndarray, hud_text: Optional[str] = None) -> None:
         self._update_texture(field)
         total_w = self.viewport_w + self.panel_width
         glViewport(0, 0, total_w, self.viewport_h)
@@ -259,7 +339,7 @@ class GlobeViewer:
 
         self._draw_globe()
         if self.panel_width:
-            self._draw_panel()
+            self._draw_panel(hud_text)
 
         pygame.display.flip()
 
@@ -287,14 +367,30 @@ class GlobeViewer:
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[0] < self.viewport_w:
                 self.dragging = True
                 self.last_mouse = event.pos
+                self.press_pos = event.pos
             elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                # A press+release that barely moved is a click (select a tile), not an orbit drag.
+                if self.press_pos is not None:
+                    dx = event.pos[0] - self.press_pos[0]
+                    dy = event.pos[1] - self.press_pos[1]
+                    if dx * dx + dy * dy <= self.CLICK_SLOP_PX**2:
+                        self.selected_cell = self.pick_cell(self.press_pos)  # None (deselect) off-globe
                 self.dragging = False
+                self.press_pos = None
             elif event.type == pygame.MOUSEMOTION and self.dragging:
                 dx = event.pos[0] - self.last_mouse[0]
                 dy = event.pos[1] - self.last_mouse[1]
                 self.yaw += dx * 0.4
                 self.pitch = max(-90.0, min(90.0, self.pitch + dy * 0.4))
                 self.last_mouse = event.pos
+
+        # Re-picked every frame, not just on motion, so the highlight follows the globe when it
+        # rotates under a still cursor. Off while orbiting, so a drag doesn't paint a trail.
+        mouse = pygame.mouse.get_pos()
+        if self.dragging or not pygame.mouse.get_focused() or mouse[0] >= self.viewport_w:
+            self.hovered_cell = None
+        else:
+            self.hovered_cell = self.pick_cell(mouse)
         return actions
 
     def _translate_to_panel(self, event: pygame.event.Event) -> pygame.event.Event:

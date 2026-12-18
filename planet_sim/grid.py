@@ -25,6 +25,28 @@ class Grid:
         lon = np.linspace(-180.0, 180.0, self.width, endpoint=False)
         return np.meshgrid(lat, lon, indexing="ij")
 
+    def cell_at(self, lat: float, lon: float) -> tuple:
+        """(row, col) of the cell whose center (per latlon()) is nearest to lat/lon in degrees.
+        Inverse of latlon(): rows are spaced 180/(H-1) apart from -90, columns 360/W apart from -180
+        and wrap, so lon 179.5 and -180.5 both resolve correctly."""
+        row = int(np.clip(np.round((lat + 90.0) * (self.height - 1) / 180.0), 0, self.height - 1))
+        col = int(np.round((lon + 180.0) * self.width / 360.0)) % self.width
+        return row, col
+
+    def cell_bounds(self, row: int, col: int) -> tuple:
+        """(lat_lo, lat_hi, lon_lo, lon_hi) in degrees of the area cell_at() assigns to (row, col).
+        Latitude is clipped to [-90, 90], so pole rows are half-height."""
+        dlat = 180.0 / (self.height - 1)
+        dlon = 360.0 / self.width
+        lat_c = -90.0 + row * dlat
+        lon_c = -180.0 + col * dlon
+        return (
+            max(lat_c - dlat / 2, -90.0),
+            min(lat_c + dlat / 2, 90.0),
+            lon_c - dlon / 2,
+            lon_c + dlon / 2,
+        )
+
     def new_east_flux(self, fill_value: float = 0.0) -> np.ndarray:
         """Flux crossing east-west cell boundaries, shape (H, W).
 

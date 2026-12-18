@@ -6,6 +6,8 @@
 Flip between them with the Mode buttons in the panel. A flat-map equivalent is planned separately.
 """
 
+import numpy as np
+
 from sim.model import setup_world, step
 from reference_data.climate_data import BerkeleyEarthTemperature
 from planet_sim.grid import Grid
@@ -23,6 +25,25 @@ REAL_DATA_STYLE = {
     "baseline": ("coolwarm", -60.0, 40.0),
     "anomaly": ("coolwarm", -8.0, 8.0),
 }
+
+
+def tile_info(grid, terrain, state, cell, sim_mode, field, layer) -> list:
+    """Panel lines describing the clicked tile. Type is static terrain; temperature is whatever
+    the globe is showing -- the sim's state in Kelvin, or the selected Berkeley Earth layer in C."""
+    i, j = cell
+    lat_lo, lat_hi, lon_lo, lon_hi = grid.cell_bounds(i, j)
+    lines = [
+        f"Tile (row {i}, col {j})",
+        f"Lat {(lat_lo + lat_hi) / 2:+.1f}, lon {(lon_lo + lon_hi) / 2:+.1f}",
+        f"Type: {'land' if terrain.land_mask[i, j] else 'water'}",
+    ]
+    if sim_mode:
+        lines.append(f"Temperature: {state.cell(i, j, terrain).temperature:.1f} K")
+    else:
+        value = field[i, j]
+        label = "Temperature" if layer == "nominal" else f"Temp {layer}"
+        lines.append(f"{label}: no data" if np.isnan(value) else f"{label}: {value:+.1f} C")
+    return lines
 
 
 def main():
@@ -85,7 +106,12 @@ def main():
                 loaded_data = (year, layer)
             field = cached_field
 
-        viewer.draw(field)
+        hud_lines = []
+        if viewer.selected_cell is not None:
+            hud_lines += tile_info(grid, terrain, state, viewer.selected_cell, sim_mode, field, layer_group.active)
+        if sim_mode:
+            hud_lines.append(f"Tick: {state.tick}")
+        viewer.draw(field, hud_text="\n".join(hud_lines) or None)
         viewer.tick(FPS)
 
     viewer.quit()
