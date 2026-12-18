@@ -110,18 +110,26 @@ class ButtonGroup:
     BUTTON_H = 26
     GAP = 6
 
-    def __init__(self, rect_top_left: tuple, width: int, label: str, options: list, active: str):
+    def __init__(self, rect_top_left: tuple, width: int, label: str, options: list, active: str, horizontal: bool = False):
         self.label = label
         self.options = options
         self.active = active
+        self.horizontal = horizontal  # one row of equal-width buttons instead of a vertical stack
         self.visible = True  # when False, ignored by handle_event/draw -- lets a caller show/hide per mode
         x, y = rect_top_left
         self.rects = {}
+        n = len(options)
+        button_w = (width - (n - 1) * self.GAP) // n
         for i, opt in enumerate(options):
-            self.rects[opt] = pygame.Rect(x, y + i * (self.BUTTON_H + self.GAP), width, self.BUTTON_H)
+            if horizontal:
+                self.rects[opt] = pygame.Rect(x + i * (button_w + self.GAP), y, button_w, self.BUTTON_H)
+            else:
+                self.rects[opt] = pygame.Rect(x, y + i * (self.BUTTON_H + self.GAP), width, self.BUTTON_H)
 
     @property
     def height(self) -> int:
+        if self.horizontal:
+            return self.BUTTON_H
         return len(self.options) * (self.BUTTON_H + self.GAP) - self.GAP
 
     def handle_event(self, event: pygame.event.Event) -> bool:

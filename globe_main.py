@@ -13,6 +13,7 @@ from sim.model import DAYS_PER_MONTH, MONTH_NAMES, SECONDS_PER_DAY, calendar, se
 from reference_data.climate_data import BerkeleyEarthTemperature
 from planet_sim.grid import Grid
 from planet_sim.globe_viewer import GlobeViewer
+from planet_sim.units import SYMBOL, UNITS, format_temp, legend_ticks
 
 FPS = 30
 # One tick (one frame) = one month of sim time, run as several sub-steps of step(). The sub-step
@@ -72,10 +73,26 @@ def run_controls(keys: list, play_button, step_button, playing: bool) -> tuple:
     return playing, (steps if steps else int(playing))
 
 
-def tile_info(grid, terrain, state, cell, sim_mode, field, layer) -> list:
+def field_units(sim_mode: bool, layer: str) -> tuple:
+    """(native unit, is a difference) of the field on the globe: the sim works in K; the Berkeley
+    Earth layers are in C, and the anomaly layer is a difference from the baseline."""
+    if sim_mode:
+        return "K", False
+    return "C", layer == "anomaly"
+
+
+def legend_for(sim_mode: bool, layer: str, unit: str, vmin: float, vmax: float) -> dict:
+    """Title and ticks for the globe's color legend, labelled in the display unit."""
+    native, diff = field_units(sim_mode, layer)
+    name = "Day-mean temp" if sim_mode else {"nominal": "Temperature", "baseline": "1951-80 mean", "anomaly": "Anomaly"}[layer]
+    return {"title": f"{name} ({SYMBOL[unit]})", "ticks": legend_ticks(vmin, vmax, native, unit, diff)}
+
+
+def tile_info(grid, terrain, state, cell, sim_mode, field, layer, unit="K") -> list:
     """Panel lines describing the clicked tile. Type is static terrain; temperature is whatever
-    the globe is showing -- the sim's day-mean temperature in Kelvin (plus the instantaneous value
-    at the end of the month), or the selected Berkeley Earth layer in C."""
+    the globe is showing -- the sim's day-mean temperature (plus the instantaneous value at the end
+    of the month), or the selected Berkeley Earth layer -- converted to the display unit."""
+    native, diff = field_units(sim_mode, layer)
     i, j = cell
     lat_lo, lat_hi, lon_lo, lon_hi = grid.cell_bounds(i, j)
     lines = [
@@ -86,12 +103,12 @@ def tile_info(grid, terrain, state, cell, sim_mode, field, layer) -> list:
     if sim_mode:
         c = state.cell(i, j, terrain)
         if "temperature_day_mean" in state.fields:
-            lines.append(f"Temp (day mean): {c.temperature_day_mean:.1f} K")
-        lines.append(f"Temp (12:00 UTC): {c.temperature:.1f} K")
+            lines.append(f"Temp (day mean): {format_temp(c.temperature_day_mean, native, unit)}")
+        lines.append(f"Temp (12:00 UTC): {format_temp(c.temperature, native, unit)}")
     else:
         value = field[i, j]
         label = "Temperature" if layer == "nominal" else f"Temp {layer}"
-        lines.append(f"{label}: no data" if np.isnan(value) else f"{label}: {value:+.1f} C")
+        lines.append(f"{label}: no data" if np.isnan(value) else f"{label}: {format_temp(value, native, unit, diff)}")
     return lines
 
 
@@ -106,8 +123,9 @@ def main():
     mode_group = viewer.add_button_group(
         "mode", options=["simulation", "real_data"], active="simulation", label="Mode"
     )
+    unit_group = viewer.add_button_group("units", options=list(UNITS), active="K", label="Units", horizontal=True)
     play_button, step_button = viewer.add_button_row(
-        "Run  (Space / Right arrow)", [("play", "Pause"), ("step", "Step +1 month")]
+        "Run  (Space / Right arrow)", [("play", "Play"), ("step", "Step +1 month")]
     )
     irradiance_slider = viewer.add_slider(
         "irradiance", min_val=800.0, max_val=1800.0, value=state.params["irradiance"], label="Solar irradiance (W/m^2)"
@@ -123,7 +141,7 @@ def main():
     shown_style = None  # (mode,) or (mode, layer) -- forces a set_cmap on the first frame / on change
     loaded_data = None  # (year, layer) cache key for the real-data field
     cached_field = None
-    playing = True  # False = paused: the sim only advances when stepped
+    playing = False  # starts paused: press Play/Space to run, or Step/Right to advance one month
 
     running = True
     while running:
@@ -170,14 +188,16 @@ def main():
                 loaded_data = (year, layer)
             field = cached_field
 
+        unit = unit_group.active
         hud_lines = []
         if viewer.selected_cell is not None:
-            hud_lines += tile_info(grid, terrain, state, viewer.selected_cell, sim_mode, field, layer_group.active)
+            hud_lines += tile_info(grid, terrain, state, viewer.selected_cell, sim_mode, field, layer_group.active, unit)
         if sim_mode:
             year, month, day = calendar(state)
             hud_lines.append(f"Year {year}, {MONTH_NAMES[month]} {day}" + ("" if playing else "  (paused)"))
             hud_lines.append(f"Sun over lat {state.params['subsolar_lat']:+.1f}")
-        viewer.draw(field, hud_text="\n".join(hud_lines) or None)
+        legend = legend_for(sim_mode, layer_group.active, unit, viewer.vmin, viewer.vmax)
+        viewer.draw(field, hud_text="\n".join(hud_lines) or None, legend=legend)
         viewer.tick(FPS)
 
     viewer.quit()

@@ -145,6 +145,9 @@ class GlobeViewer:
         self._tex_coords = grid_tex_coords(mesh_uv, grid.width, grid.height)
         self.texture_id = glGenTextures(1)
         self.panel_texture_id = glGenTextures(1) if panel_width else None
+        self.legend_texture_id = glGenTextures(1)
+        self._legend_key = None  # what the uploaded legend texture shows, to skip rebuilding it
+        self._legend_size = (0, 0)
 
     def add_slider(self, name: str, min_val: float, max_val: float, value: float, label: str) -> Slider:
         """Placeholder control panel widget -- reads self.sliders[name].value, wires to no physics.
@@ -157,13 +160,14 @@ class GlobeViewer:
         self._panel_y = y + self.SLIDER_ROW_H - 24
         return slider
 
-    def add_button_group(self, name: str, options: list, active: str, label: str) -> ButtonGroup:
+    def add_button_group(self, name: str, options: list, active: str, label: str, horizontal: bool = False) -> ButtonGroup:
         """Radio-button-style layer/mode switcher -- reads self.button_groups[name].active.
-        Rect is in panel-local pixel coordinates (0,0 = panel's top-left), not window coordinates."""
+        Rect is in panel-local pixel coordinates (0,0 = panel's top-left), not window coordinates.
+        horizontal=True lays the options out in one row (for short labels like units)."""
         track_w = self.panel_width - 2 * self.PANEL_PADDING
         x = self.PANEL_PADDING
         y = self._panel_y + 24
-        group = ButtonGroup((x, y), track_w, label, options, active)
+        group = ButtonGroup((x, y), track_w, label, options, active, horizontal=horizontal)
         self.button_groups[name] = group
         self._panel_y = y + group.height + 20
         return group
@@ -355,17 +359,24 @@ class GlobeViewer:
             for line in lines:
                 panel_surf.blit(self.font.render(line, True, (255, 255, 255)), (self.PANEL_PADDING, y))
                 y += self.TEXT_LINE_H
-        # flipped=True: GL texture row 0 is the bottom texel, pygame surface row 0 is the top pixel
-        tex_data = pygame.image.tostring(panel_surf, "RGBA", True)
+        self._upload_overlay(self.panel_texture_id, panel_surf)
+        self._draw_overlay(self.panel_texture_id, self.viewport_w, 0, self.panel_width, self.viewport_h)
 
-        glBindTexture(GL_TEXTURE_2D, self.panel_texture_id)
+    def _upload_overlay(self, texture_id, surf: pygame.Surface) -> None:
+        """Upload a pygame RGBA surface as a texture, for _draw_overlay."""
+        # flipped=True: GL texture row 0 is the bottom texel, pygame surface row 0 is the top pixel
+        tex_data = pygame.image.tostring(surf, "RGBA", True)
+        glBindTexture(GL_TEXTURE_2D, texture_id)
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-        glTexImage2D(
-            GL_TEXTURE_2D, 0, GL_RGBA, self.panel_width, self.viewport_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_data
-        )
+        w, h = surf.get_size()
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_data)
 
+    def _draw_overlay(self, texture_id, x0: int, y0: int, w: int, h: int) -> None:
+        """Composite an uploaded overlay texture over the scene, 1:1 in window pixels. (x0, y0) is
+        its bottom-left corner in GL window coordinates (y up from the window's bottom edge)."""
+        glBindTexture(GL_TEXTURE_2D, texture_id)
         total_w = self.viewport_w + self.panel_width
         glViewport(0, 0, total_w, self.viewport_h)
         glMatrixMode(GL_PROJECTION)
@@ -380,8 +391,7 @@ class GlobeViewer:
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
 
-        x0, x1 = self.viewport_w, total_w
-        y0, y1 = 0, self.viewport_h
+        x1, y1 = x0 + w, y0 + h
         glBegin(GL_QUADS)
         glTexCoord2f(0, 0)
         glVertex2f(x0, y0)
@@ -399,13 +409,64 @@ class GlobeViewer:
         glMatrixMode(GL_MODELVIEW)
         glPopMatrix()
 
-    def draw(self, field: np.ndarray, hud_text: Optional[str] = None) -> None:
+    LEGEND_BG_COLOR = (20, 20, 25, 200)
+    LEGEND_MARGIN = 12  # gap from the viewport's bottom-right corner
+    LEGEND_PAD = 10
+    LEGEND_BAR_W = 16
+    LEGEND_BAR_H = 170
+
+    def _build_legend(self, title: str, ticks: list) -> pygame.Surface:
+        """Color bar for the current colormap and vmin..vmax (max at the top), with tick marks at
+        each tick's native value and its display label."""
+        pad, bar_w, bar_h = self.LEGEND_PAD, self.LEGEND_BAR_W, self.LEGEND_BAR_H
+        title_surf = self.font.render(title, True, (255, 255, 255))
+        label_surfs = [(native, self.font.render(label, True, (230, 230, 230))) for native, label in ticks]
+        label_w = max([s.get_width() for _, s in label_surfs], default=0)
+        title_h = title_surf.get_height()
+        w = max(pad + bar_w + 8 + label_w + pad, title_surf.get_width() + 2 * pad)
+        bar_top = pad + title_h + 8
+        h = bar_top + bar_h + pad
+
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        surf.fill(self.LEGEND_BG_COLOR)
+        surf.blit(title_surf, (pad, pad))
+        n = len(self.lut)
+        for y in range(bar_h):  # top row = vmax
+            color = self.lut[int(round((1.0 - y / (bar_h - 1)) * (n - 1)))]
+            pygame.draw.line(surf, tuple(int(c) for c in color), (pad, bar_top + y), (pad + bar_w - 1, bar_top + y))
+        pygame.draw.rect(surf, (200, 200, 200), (pad, bar_top, bar_w, bar_h), width=1)
+
+        span = (self.vmax - self.vmin) or 1.0
+        for native, label_surf in label_surfs:
+            y = bar_top + round((1.0 - (native - self.vmin) / span) * (bar_h - 1))
+            pygame.draw.line(surf, (255, 255, 255), (pad + bar_w, y), (pad + bar_w + 4, y))
+            surf.blit(label_surf, (pad + bar_w + 8, y - label_surf.get_height() // 2))
+        return surf
+
+    def _draw_legend(self, legend: dict) -> None:
+        """legend = {"title": str, "ticks": [(native_value, label), ...]}. Rebuilt only when it or
+        the color scale changes; drawn in the 3D viewport's bottom-right corner."""
+        key = (legend["title"], tuple(legend["ticks"]), self.vmin, self.vmax, id(self.lut))
+        if key != self._legend_key:
+            surf = self._build_legend(legend["title"], legend["ticks"])
+            self._upload_overlay(self.legend_texture_id, surf)
+            self._legend_size = surf.get_size()
+            self._legend_key = key
+        w, h = self._legend_size
+        x0 = self.viewport_w - w - self.LEGEND_MARGIN
+        self._draw_overlay(self.legend_texture_id, x0, self.LEGEND_MARGIN, w, h)
+
+    def draw(self, field: np.ndarray, hud_text: Optional[str] = None, legend: Optional[dict] = None) -> None:
+        """Render one frame. legend, if given, is {"title": str, "ticks": [(native_value, label)]}:
+        the caller decides units and labels, the viewer places ticks on its own vmin..vmax scale."""
         self._update_texture(field)
         total_w = self.viewport_w + self.panel_width
         glViewport(0, 0, total_w, self.viewport_h)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
 
         self._draw_globe()
+        if legend is not None and self.vmin is not None and self.vmax is not None:
+            self._draw_legend(legend)
         if self.panel_width:
             self._draw_panel(hud_text)
 
