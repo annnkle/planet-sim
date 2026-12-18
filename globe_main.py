@@ -7,6 +7,7 @@ Flip between them with the Mode buttons in the panel. A flat-map equivalent is p
 """
 
 import numpy as np
+import pygame
 
 from sim.model import DAYS_PER_MONTH, MONTH_NAMES, SECONDS_PER_DAY, calendar, setup_world, step
 from reference_data.climate_data import BerkeleyEarthTemperature
@@ -49,6 +50,26 @@ def advance_month(grid, terrain, state) -> None:
     state.tick += 1  # one tick = one month
 
 
+def run_controls(keys: list, play_button, step_button, playing: bool) -> tuple:
+    """Apply this frame's pause/play and step input. Returns (playing, months to run this frame).
+
+    Space or the Play/Pause button toggles; Right arrow or the Step button advances one month each
+    and pauses, so you stop on the month you stepped to. Every click and key press counts, even
+    several in one frame."""
+    toggles = keys.count(pygame.K_SPACE)
+    while play_button.take_click():
+        toggles += 1
+    steps = keys.count(pygame.K_RIGHT)
+    while step_button.take_click():
+        steps += 1
+    if toggles % 2:
+        playing = not playing
+    if steps:
+        playing = False
+    play_button.text = "Pause" if playing else "Play"
+    return playing, (steps if steps else int(playing))
+
+
 def tile_info(grid, terrain, state, cell, sim_mode, field, layer) -> list:
     """Panel lines describing the clicked tile. Type is static terrain; temperature is whatever
     the globe is showing -- the sim's day-mean temperature in Kelvin (plus the instantaneous value
@@ -83,6 +104,9 @@ def main():
     mode_group = viewer.add_button_group(
         "mode", options=["simulation", "real_data"], active="simulation", label="Mode"
     )
+    play_button, step_button = viewer.add_button_row(
+        "Run  (Space / Right arrow)", [("play", "Pause"), ("step", "Step +1 month")]
+    )
     irradiance_slider = viewer.add_slider(
         "irradiance", min_val=800.0, max_val=1800.0, value=state.params["irradiance"], label="Solar irradiance (W/m^2)"
     )
@@ -97,6 +121,7 @@ def main():
     shown_style = None  # (mode,) or (mode, layer) -- forces a set_cmap on the first frame / on change
     loaded_data = None  # (year, layer) cache key for the real-data field
     cached_field = None
+    playing = True  # False = paused: the sim only advances when stepped
 
     running = True
     while running:
@@ -108,6 +133,8 @@ def main():
         sim_mode = mode_group.active == "simulation"
         irradiance_slider.visible = sim_mode
         tilt_slider.visible = sim_mode
+        play_button.visible = sim_mode
+        step_button.visible = sim_mode
         year_slider.visible = not sim_mode
         layer_group.visible = not sim_mode
 
@@ -120,8 +147,11 @@ def main():
                 viewer.vmin, viewer.vmax = vmin, vmax
                 shown_style = ("sim",)
 
-            advance_month(grid, terrain, state)
-            field = state["temperature_day_mean"]
+            playing, months = run_controls(actions["keys"], play_button, step_button, playing)
+            for _ in range(months):
+                advance_month(grid, terrain, state)
+            # Paused before the first month has run, there's no day mean yet: show the start state.
+            field = state.fields.get("temperature_day_mean", state["temperature"])
         else:
             layer = layer_group.active
             if shown_style != ("real", layer):
@@ -141,7 +171,7 @@ def main():
             hud_lines += tile_info(grid, terrain, state, viewer.selected_cell, sim_mode, field, layer_group.active)
         if sim_mode:
             year, month, day = calendar(state)
-            hud_lines.append(f"Year {year}, {MONTH_NAMES[month]} {day}")
+            hud_lines.append(f"Year {year}, {MONTH_NAMES[month]} {day}" + ("" if playing else "  (paused)"))
             hud_lines.append(f"Sun over lat {state.params['subsolar_lat']:+.1f}")
         viewer.draw(field, hud_text="\n".join(hud_lines) or None)
         viewer.tick(FPS)

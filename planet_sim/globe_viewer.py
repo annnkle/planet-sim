@@ -59,7 +59,7 @@ from OpenGL.GLU import gluOrtho2D, gluPerspective, gluUnProject
 
 from .grid import Grid
 from .sphere_mesh import build_sphere_mesh, grid_tex_coords, latlon_to_point, point_to_latlon, ray_sphere_hit
-from .ui import ButtonGroup, Slider
+from .ui import Button, ButtonGroup, Slider
 
 
 def _build_lut(cmap_name: str, n: int = 256) -> np.ndarray:
@@ -127,6 +127,7 @@ class GlobeViewer:
         self.font = pygame.font.SysFont(None, 18)
         self.sliders: dict[str, Slider] = {}
         self.button_groups: dict[str, ButtonGroup] = {}
+        self.buttons: dict[str, Button] = {}
         self._panel_y = self.PANEL_PADDING  # shared layout cursor, so widgets stack in insertion order
 
         glEnable(GL_DEPTH_TEST)
@@ -164,6 +165,24 @@ class GlobeViewer:
         self.button_groups[name] = group
         self._panel_y = y + group.height + 20
         return group
+
+    BUTTON_GAP = 6
+
+    def add_button_row(self, label: str, buttons: list) -> list:
+        """A row of equal-width push buttons, buttons = [(name, text), ...], with one caption above.
+        Read clicks with self.buttons[name].take_click(). Panel-local coordinates, like the sliders."""
+        track_w = self.panel_width - 2 * self.PANEL_PADDING
+        n = len(buttons)
+        w = (track_w - (n - 1) * self.BUTTON_GAP) // n
+        y = self._panel_y + 24
+        made = []
+        for k, (name, text) in enumerate(buttons):
+            x = self.PANEL_PADDING + k * (w + self.BUTTON_GAP)
+            button = Button(pygame.Rect(x, y, w, ButtonGroup.BUTTON_H), text, label=label if k == 0 else "")
+            self.buttons[name] = button
+            made.append(button)
+        self._panel_y = y + ButtonGroup.BUTTON_H + 20
+        return made
 
     NO_DATA_COLOR = (90, 90, 90)
 
@@ -280,6 +299,8 @@ class GlobeViewer:
             slider.draw(panel_surf, self.font)
         for group in self.button_groups.values():
             group.draw(panel_surf, self.font)
+        for button in self.buttons.values():
+            button.draw(panel_surf, self.font)
         if hud_text:
             # font.render can't do newlines: stack the lines up from the panel's bottom edge
             lines = hud_text.split("\n")
@@ -344,24 +365,30 @@ class GlobeViewer:
         pygame.display.flip()
 
     def poll_events(self) -> dict:
-        actions = {"quit": False}
+        """Handle this frame's input. Returns {"quit": bool, "keys": [pygame key codes pressed this
+        frame]} -- keys other than quit (Esc/q) are left for the caller to interpret."""
+        actions = {"quit": False, "keys": []}
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 actions["quit"] = True
                 continue
-            if event.type == pygame.KEYDOWN and event.key in (pygame.K_ESCAPE, pygame.K_q):
-                actions["quit"] = True
-                continue
+            if event.type == pygame.KEYDOWN:
+                if event.key in (pygame.K_ESCAPE, pygame.K_q):
+                    actions["quit"] = True
+                    continue
+                actions["keys"].append(event.key)
 
             # Slider rects live in panel-local coords (x starts at PANEL_PADDING, e.g. 20), so a
             # translated globe-area click lands at a large negative x and can't collide with one --
             # safe to always forward every mouse event, letting Slider's own dragging flag decide.
-            if self.sliders or self.button_groups:
+            if self.sliders or self.button_groups or self.buttons:
                 panel_event = self._translate_to_panel(event)
                 for slider in self.sliders.values():
                     slider.handle_event(panel_event)
                 for group in self.button_groups.values():
                     group.handle_event(panel_event)
+                for button in self.buttons.values():
+                    button.handle_event(panel_event)
 
             # Only start orbiting on a press that lands inside the 3D viewport, not the panel.
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[0] < self.viewport_w:

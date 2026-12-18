@@ -58,6 +58,48 @@ class Slider:
         surface.blit(value_surf, (self.rect.left, self.rect.bottom + 4))
 
 
+class Button:
+    """A momentary push button. Clicks are queued and read with take_click(), so a click between
+    two frames is never lost and is acted on exactly once."""
+
+    BG_COLOR = (60, 60, 66)
+    BORDER_COLOR = (120, 120, 130)
+    TEXT_COLOR = (255, 255, 255)
+
+    def __init__(self, rect: pygame.Rect, text: str, label: str = ""):
+        self.rect = rect
+        self.text = text  # caller may change it, e.g. a Play/Pause toggle
+        self.label = label  # optional caption drawn above the button
+        self.visible = True  # when False, ignored by handle_event/draw -- lets a caller show/hide per mode
+        self._clicks = 0
+
+    def handle_event(self, event: pygame.event.Event) -> bool:
+        """Returns True if this event clicked the button."""
+        if not self.visible:
+            return False
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and self.rect.collidepoint(event.pos):
+            self._clicks += 1
+            return True
+        return False
+
+    def take_click(self) -> bool:
+        """True (once per click) if the button was clicked since the last call."""
+        if self._clicks:
+            self._clicks -= 1
+            return True
+        return False
+
+    def draw(self, surface: pygame.Surface, font: pygame.font.Font) -> None:
+        if not self.visible:
+            return
+        if self.label:
+            surface.blit(font.render(self.label, True, self.TEXT_COLOR), (self.rect.left, self.rect.top - 18))
+        pygame.draw.rect(surface, self.BG_COLOR, self.rect, border_radius=4)
+        pygame.draw.rect(surface, self.BORDER_COLOR, self.rect, width=1, border_radius=4)
+        text_surf = font.render(self.text, True, self.TEXT_COLOR)
+        surface.blit(text_surf, text_surf.get_rect(center=self.rect.center))
+
+
 class ButtonGroup:
     """A vertical stack of buttons where exactly one option is active at a time (radio-button style)."""
 
