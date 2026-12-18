@@ -9,6 +9,7 @@ from OpenGL.GL import (
     GL_DEPTH_BUFFER_BIT,
     GL_DEPTH_TEST,
     GL_LINE_LOOP,
+    GL_LINES,
     GL_LINEAR,
     GL_MODELVIEW,
     GL_MODELVIEW_MATRIX,
@@ -115,6 +116,7 @@ class GlobeViewer:
         self.land_mask = land_mask
         self.yaw = 0.0
         self.pitch = 20.0
+        self.axis_tilt_deg = 0.0  # how far the globe's spin axis leans from vertical (the orbit normal); set by the caller
         self.dragging = False
         self.last_mouse = (0, 0)
         self.press_pos = None  # where the current left-button press started, to tell clicks from drags
@@ -231,8 +233,13 @@ class GlobeViewer:
         glTranslatef(0.0, 0.0, -6.0)
         glRotatef(self.pitch, 1, 0, 0)
         glRotatef(self.yaw, 0, 1, 0)
+        # Here "up" is the orbit normal: draw it as a dashed reference, then lean the planet by the
+        # axial tilt so its spin axis (model +y) sits axis_tilt_deg away from it. Drag-yaw turns
+        # the view about the orbit normal, like walking around a tilted classroom globe.
+        self._draw_orbit_normal()
+        glRotatef(self.axis_tilt_deg, 0, 0, 1)
 
-        # Kept for picking: exactly the matrices GL drew this frame's globe with.
+        # Kept for picking: exactly the matrices GL drew this frame's globe with (tilt included).
         self._globe_modelview = glGetDoublev(GL_MODELVIEW_MATRIX)
         self._globe_projection = glGetDoublev(GL_PROJECTION_MATRIX)
 
@@ -249,6 +256,46 @@ class GlobeViewer:
 
         if self.selected_cell is not None:
             self._draw_cell_outline(*self.selected_cell)
+        self._draw_spin_axis()
+
+    AXIS_LENGTH = 1.45  # how far the drawn axes reach from the center, in globe radii
+    AXIS_NORTH_COLOR = (1.0, 0.35, 0.35)
+    AXIS_SOUTH_COLOR = (0.45, 0.6, 1.0)
+    ORBIT_NORMAL_COLOR = (0.45, 0.45, 0.5)
+
+    def _draw_spin_axis(self) -> None:
+        """The planet's rotation axis through both poles, in model space (+y = north). The part
+        inside the globe is hidden by the depth test, leaving a stub out of each pole: red north,
+        blue south."""
+        r = self.radius * self.AXIS_LENGTH
+        glDisable(GL_TEXTURE_2D)
+        glLineWidth(3.0)
+        glBegin(GL_LINES)
+        glColor3f(*self.AXIS_NORTH_COLOR)
+        glVertex3f(0.0, 0.0, 0.0)
+        glVertex3f(0.0, r, 0.0)
+        glColor3f(*self.AXIS_SOUTH_COLOR)
+        glVertex3f(0.0, 0.0, 0.0)
+        glVertex3f(0.0, -r, 0.0)
+        glEnd()
+        glLineWidth(1.0)
+        glColor3f(1.0, 1.0, 1.0)  # textures are modulated by the current color; restore white
+        glEnable(GL_TEXTURE_2D)
+
+    def _draw_orbit_normal(self, dashes: int = 12) -> None:
+        """Dashed vertical reference line (perpendicular to the orbit), same length as the spin axis,
+        so the angle between the two shows the axial tilt."""
+        r = self.radius * self.AXIS_LENGTH
+        ys = np.linspace(-r, r, 2 * dashes + 1)
+        glDisable(GL_TEXTURE_2D)
+        glColor3f(*self.ORBIT_NORMAL_COLOR)
+        glBegin(GL_LINES)
+        for k in range(0, len(ys) - 1, 2):
+            glVertex3f(0.0, ys[k], 0.0)
+            glVertex3f(0.0, ys[k + 1], 0.0)
+        glEnd()
+        glColor3f(1.0, 1.0, 1.0)
+        glEnable(GL_TEXTURE_2D)
 
     SELECTION_COLOR = (1.0, 1.0, 0.2)
     SELECTION_LIFT = 1.004  # draw the outline just above the surface so it isn't depth-fought

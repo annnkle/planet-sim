@@ -25,6 +25,8 @@ SUBSTEPS_PER_TICK = DAYS_PER_MONTH * SUBSTEPS_PER_DAY
 DT = SECONDS_PER_DAY / SUBSTEPS_PER_DAY  # seconds per sub-step
 MONTH = 7  # July snapshot; the dataset is monthly, real-data mode just fixes one month for now
 
+EARTH_TILT_DEG = 23.44  # globe lean shown in Real Data mode
+
 SIM_STYLE = ("inferno", 220.0, 310.0)
 # Fixed (not auto-scaled) so layers/years stay comparable, and anomaly is zero-centered on the
 # diverging colormap's white midpoint -- the whole point of an anomaly map.
@@ -111,7 +113,7 @@ def main():
         "irradiance", min_val=800.0, max_val=1800.0, value=state.params["irradiance"], label="Solar irradiance (W/m^2)"
     )
     tilt_slider = viewer.add_slider(
-        "axial_tilt", min_val=20.0, max_val=25.0, value=state.params["axial_tilt_deg"], label="Axial tilt (deg)"
+        "axial_tilt", min_val=0.0, max_val=180.0, value=state.params["axial_tilt_deg"], label="Axial tilt (deg)"
     )
     year_slider = viewer.add_slider("year", min_val=be.year_min, max_val=be.year_max, value=be.year_max, label="Year")
     layer_group = viewer.add_button_group(
@@ -141,6 +143,7 @@ def main():
         if sim_mode:
             state.params["irradiance"] = irradiance_slider.value
             state.params["axial_tilt_deg"] = tilt_slider.value
+            viewer.axis_tilt_deg = tilt_slider.value
             if shown_style != ("sim",):
                 cmap, vmin, vmax = SIM_STYLE
                 viewer.set_cmap(cmap)
@@ -153,6 +156,7 @@ def main():
             # Paused before the first month has run, there's no day mean yet: show the start state.
             field = state.fields.get("temperature_day_mean", state["temperature"])
         else:
+            viewer.axis_tilt_deg = EARTH_TILT_DEG  # the real data is Earth's
             layer = layer_group.active
             if shown_style != ("real", layer):
                 cmap, vmin, vmax = REAL_DATA_STYLE[layer]
