@@ -1,10 +1,18 @@
 """Rotatable globe with two toggleable modes:
 
-  Simulation  -- the physics model in sim/model.py, driven by the irradiance slider
+  Simulation  -- the physics model in sim/model.py. The panel's sliders are the settings for the
+                 next run; the bar under the globe runs N years (computed a slice per frame, so
+                 the window stays responsive), records every month into a Timeline, and scrubs /
+                 plays it back and forth. Running from an earlier month replaces what came after.
   Real Data   -- Berkeley Earth's actual Earth temperature, driven by the year + layer controls
 
 Flip between them with the Mode buttons in the panel. A flat-map equivalent is planned separately.
 """
+
+import time
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pygame
@@ -23,6 +31,8 @@ from sim.model import (
 from reference_data.climate_data import BerkeleyEarthTemperature
 from planet_sim.grid import Grid
 from planet_sim.globe_viewer import GlobeViewer
+from planet_sim.timeline import Timeline
+from planet_sim.ui import Button, ButtonGroup, Scrubber, Slider
 from planet_sim.units import SYMBOL, UNITS, format_temp, legend_ticks
 
 FPS = 30
@@ -48,39 +58,74 @@ REAL_DATA_STYLE = {
 }
 
 
-def advance_month(grid, terrain, state) -> None:
-    """Run one tick (one month) of sub-steps and store state["temperature_day_mean"]: each tile's
-    temperature averaged over the month's last day, one sample after each of that day's sub-steps
-    (evenly spaced, 6 h apart). A single end-of-month snapshot is always the same UTC time, which
-    freezes half the planet at night; the day mean shows every tile on equal terms."""
+def month_substeps(grid, terrain, state):
+    """One tick (one month) of sub-steps, as a generator that yields after each sub-step, so a
+    long run can be spread over many frames. When exhausted it has stored
+    state["temperature_day_mean"] -- each tile's temperature averaged over the month's last day,
+    one sample after each of that day's sub-steps (evenly spaced, 6 h apart) -- and advanced
+    state.tick. A single end-of-month snapshot is always the same UTC time, which freezes half the
+    planet at night; the day mean shows every tile on equal terms."""
     day_sum = grid.new_field()
     first_of_last_day = SUBSTEPS_PER_TICK - SUBSTEPS_PER_DAY
     for k in range(SUBSTEPS_PER_TICK):
         step(grid, terrain, state, DT)
         if k >= first_of_last_day:
             day_sum += state["temperature"]
+        yield
     state["temperature_day_mean"] = day_sum / SUBSTEPS_PER_DAY
     state.tick += 1  # one tick = one month
 
 
-def run_controls(keys: list, play_button, step_button, playing: bool) -> tuple:
-    """Apply this frame's pause/play and step input. Returns (playing, months to run this frame).
+def advance_month(grid, terrain, state) -> None:
+    """Run one whole month at once (see month_substeps)."""
+    for _ in month_substeps(grid, terrain, state):
+        pass
 
-    Space or the Play/Pause button toggles; Right arrow or the Step button advances one month each
-    and pauses, so you stop on the month you stepped to. Every click and key press counts, even
-    several in one frame."""
-    toggles = keys.count(pygame.K_SPACE)
-    while play_button.take_click():
-        toggles += 1
-    steps = keys.count(pygame.K_RIGHT)
-    while step_button.take_click():
-        steps += 1
-    if toggles % 2:
-        playing = not playing
-    if steps:
-        playing = False
-    play_button.text = "Pause" if playing else "Play"
-    return playing, (steps if steps else int(playing))
+
+# Fields copied into every timeline frame: what the globe and the tile info show, plus what a run
+# resumed from that frame needs (surface and air temperature).
+RECORDED_FIELDS = ("temperature_day_mean", "temperature", "air_temperature")
+
+
+class Run:
+    """A run of `months` months, computed a slice at a time so the window stays responsive:
+    advance() does sub-steps until its time budget is used up, recording each finished month into
+    the timeline. cancel() abandons the month in progress and puts the state back exactly as it
+    was at the start of that month, i.e. at the timeline's last frame."""
+
+    def __init__(self, months: int):
+        self.total = months
+        self.done = 0
+        self._month = None  # generator for the month in progress
+        self._start = None  # exact copy of the state at that month's start, for cancel()
+
+    def advance(self, grid, terrain, state, timeline, budget_s: float) -> bool:
+        """Compute for about budget_s seconds. Returns True when the run is complete."""
+        deadline = time.perf_counter() + budget_s
+        while self.done < self.total:
+            if self._month is None:
+                self._start = ({n: state[n].copy() for n in RECORDED_FIELDS}, dict(state.params), state.tick)
+                self._month = month_substeps(grid, terrain, state)
+            try:
+                next(self._month)
+            except StopIteration:
+                self._month = None
+                self.done += 1
+                timeline.record(state)
+                continue
+            if time.perf_counter() >= deadline:
+                return False
+        return True
+
+    def cancel(self, state) -> None:
+        if self._month is not None:
+            fields, params, tick = self._start
+            for n, a in fields.items():
+                state[n] = a
+            state.params.clear()
+            state.params.update(params)
+            state.tick = tick
+            self._month = None
 
 
 GAS_LABELS = {"N2": "N2 nitrogen", "O2": "O2 oxygen", "Ar": "Ar argon", "CO2": "CO2 carbon dioxide",
@@ -98,7 +143,8 @@ def format_fraction(x: float) -> str:
 
 def sync_composition(params: dict, gas_sliders: dict) -> None:
     """If a gas slider was moved, take its value, renormalize the mixture to sum to 1 (the other
-    gases keep their mutual proportions) and push the result back into params and every slider."""
+    gases keep their mutual proportions) and push the result back into params and every slider.
+    params must hold the sliders' previous values (it's how a moved slider is spotted)."""
     moved = {g: abs(np.log10(s.value) - np.log10(params[f"x_{g}"])) for g, s in gas_sliders.items()}
     changed = max(moved, key=moved.get)
     if moved[changed] < 1e-9:
@@ -125,10 +171,11 @@ def legend_for(sim_mode: bool, layer: str, unit: str, vmin: float, vmax: float) 
     return {"title": f"{name} ({SYMBOL[unit]})", "ticks": legend_ticks(vmin, vmax, native, unit, diff)}
 
 
-def tile_info(grid, terrain, state, cell, sim_mode, field, layer, unit="K") -> list:
+def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K") -> list:
     """Panel lines describing the clicked tile. Type is static terrain; temperature is whatever
-    the globe is showing -- the sim's day-mean temperature (plus the instantaneous value at the end
-    of the month), or the selected Berkeley Earth layer -- converted to the display unit."""
+    the globe is showing -- the sim's day-mean temperature (plus the instantaneous values at the
+    end of the month), taken from sim_fields (the timeline frame on screen), or the selected
+    Berkeley Earth layer -- converted to the display unit."""
     native, diff = field_units(sim_mode, layer)
     i, j = cell
     lat_lo, lat_hi, lon_lo, lon_hi = grid.cell_bounds(i, j)
@@ -138,11 +185,9 @@ def tile_info(grid, terrain, state, cell, sim_mode, field, layer, unit="K") -> l
         f"Type: {'land' if terrain.land_mask[i, j] else 'water'}",
     ]
     if sim_mode:
-        c = state.cell(i, j, terrain)
-        if "temperature_day_mean" in state.fields:
-            lines.append(f"Temp (day mean): {format_temp(c.temperature_day_mean, native, unit)}")
-        lines.append(f"Temp (12:00 UTC): {format_temp(c.temperature, native, unit)}")
-        lines.append(f"Air temp (12:00 UTC): {format_temp(c.air_temperature, native, unit)}")
+        lines.append(f"Temp (day mean): {format_temp(sim_fields['temperature_day_mean'][i, j], native, unit)}")
+        lines.append(f"Temp (12:00 UTC): {format_temp(sim_fields['temperature'][i, j], native, unit)}")
+        lines.append(f"Air temp (12:00 UTC): {format_temp(sim_fields['air_temperature'][i, j], native, unit)}")
     else:
         value = field[i, j]
         label = "Temperature" if layer == "nominal" else f"Temp {layer}"
@@ -150,10 +195,61 @@ def tile_info(grid, terrain, state, cell, sim_mode, field, layer, unit="K") -> l
     return lines
 
 
+SLIDER_SETTINGS = ("irradiance", "axial_tilt_deg", "surface_pressure_bar", *(f"x_{g}" for g in GASES))
+RUN_BUDGET_S = 0.1  # physics time per frame while a run is computing: ~8 FPS, ~85% of full speed
+TIMELINE_DIR = Path("output/timelines")
+PLAY_SPEEDS = {"1": 1.0, "4": 4.0, "12": 12.0}  # months of playback per second
+SPEED_TEXTS = {"1": "1 mo/s", "4": "4 mo/s", "12": "1 yr/s"}
+MESSAGE_S = 6.0  # how long a status message (saved / loaded / ...) stays in the bar
+
+
+def frame_date(frame) -> str:
+    year, month, day = calendar(SimpleNamespace(params=frame.params))
+    return f"Year {year}, {MONTH_NAMES[month]} {day}"
+
+
+def build_timeline_bar(viewer, years_default: int = 10) -> SimpleNamespace:
+    """Widgets of the bottom bar, in bar-local coordinates (bar is viewport_w x GlobeViewer.BAR_H)."""
+    w = viewer.viewport_w
+    row_y, row_h = 58, ButtonGroup.BUTTON_H
+    bar = SimpleNamespace()
+    bar.scrubber = viewer.add_bar_widget("scrubber", Scrubber(pygame.Rect(16, 34, w - 32, 4)))
+    bar.step_back = viewer.add_bar_widget("step_back", Button(pygame.Rect(16, row_y, 32, row_h), "<"))
+    bar.play_back = viewer.add_bar_widget("play_back", Button(pygame.Rect(54, row_y, 72, row_h), "<< Play"))
+    bar.play_fwd = viewer.add_bar_widget("play_fwd", Button(pygame.Rect(132, row_y, 72, row_h), "Play >>"))
+    bar.step_fwd = viewer.add_bar_widget("step_fwd", Button(pygame.Rect(210, row_y, 32, row_h), ">"))
+    bar.speed = viewer.add_bar_widget("speed", ButtonGroup((258, row_y), 200, "", list(PLAY_SPEEDS), "4", horizontal=True))
+    bar.speed.texts = SPEED_TEXTS
+    bar.years = viewer.add_bar_widget("years", Slider(
+        pygame.Rect(480, row_y + row_h // 2 - 2, 150, 4), 1, 100, years_default, "Run length",
+        fmt=lambda v: f"{round(v)} year" + ("" if round(v) == 1 else "s"),
+    ))
+    bar.run = viewer.add_bar_widget("run", Button(pygame.Rect(648, row_y, 100, row_h), "Run"))
+    bar.save = viewer.add_bar_widget("save", Button(pygame.Rect(756, row_y, 60, row_h), "Save"))
+    bar.load = viewer.add_bar_widget("load", Button(pygame.Rect(822, row_y, w - 16 - 822, row_h), "Load"))
+    return bar
+
+
+def clicks(button) -> int:
+    n = 0
+    while button.take_click():
+        n += 1
+    return n
+
+
 def main():
     grid = Grid(width=180, height=90)
     terrain, state = setup_world(grid)
     be = BerkeleyEarthTemperature()
+
+    # The timeline starts with the initial state as frame 0 (month 0, before anything has run).
+    state["temperature_day_mean"] = state["temperature"].copy()
+    timeline = Timeline(RECORDED_FIELDS)
+    timeline.record(state)
+    state_at = 0  # index of the frame `state` is exactly at, or None (mid-run, or after a load)
+    # The sliders' values, kept apart from state.params: restoring a frame rewrites state.params,
+    # and these are what the next run uses.
+    settings = {k: state.params[k] for k in SLIDER_SETTINGS}
 
     viewer = GlobeViewer(
         grid, cmap=SIM_STYLE[0], vmin=SIM_STYLE[1], vmax=SIM_STYLE[2], land_mask=terrain.land_mask, panel_width=220
@@ -164,32 +260,30 @@ def main():
     unit_group = viewer.add_button_group("units", options=list(UNITS), active="K", label="Units", horizontal=True)
     below_shared = viewer.layout_mark()  # Simulation and Real Data widgets share the space below here
 
-    # --- Simulation widgets ---
-    play_button, step_button = viewer.add_button_row(
-        "Run  (Space / Right arrow)", [("play", "Play"), ("step", "Step +1 month")]
-    )
+    # --- Simulation widgets: settings for the next run in the panel, the timeline in the bottom bar ---
     tab_group = viewer.add_button_group("tab", options=["planet", "atmosphere"], active="planet", label="Settings", horizontal=True)
     below_tabs = viewer.layout_mark()  # each tab's sliders start here
     irradiance_slider = viewer.add_slider(
-        "irradiance", min_val=800.0, max_val=1800.0, value=state.params["irradiance"], label="Solar irradiance (W/m^2)"
+        "irradiance", min_val=800.0, max_val=1800.0, value=settings["irradiance"], label="Solar irradiance (W/m^2)"
     )
     tilt_slider = viewer.add_slider(
-        "axial_tilt", min_val=0.0, max_val=180.0, value=state.params["axial_tilt_deg"], label="Axial tilt (deg)"
+        "axial_tilt", min_val=0.0, max_val=180.0, value=settings["axial_tilt_deg"], label="Axial tilt (deg)"
     )
     planet_sliders = [irradiance_slider, tilt_slider]
     viewer.layout_reset(below_tabs)
     pressure_slider = viewer.add_slider(
-        "pressure", min_val=0.0, max_val=10.0, value=state.params["surface_pressure_bar"],
+        "pressure", min_val=0.0, max_val=10.0, value=settings["surface_pressure_bar"],
         label="Surface pressure", fmt=lambda v: f"{v:.2f} bar",
     )
     gas_sliders = {
         gas: viewer.add_slider(
-            f"x_{gas}", min_val=MIN_FRACTION, max_val=1.0, value=state.params[f"x_{gas}"],
+            f"x_{gas}", min_val=MIN_FRACTION, max_val=1.0, value=settings[f"x_{gas}"],
             label=f"{GAS_LABELS[gas]}  (log scale)", log=True, fmt=format_fraction,
         )
         for gas in GASES
     }
     atmosphere_sliders = [pressure_slider, *gas_sliders.values()]
+    bar = build_timeline_bar(viewer)
 
     # --- Real Data widgets ---
     viewer.layout_reset(below_shared)
@@ -201,7 +295,24 @@ def main():
     shown_style = None  # (mode,) or (mode, layer) -- forces a set_cmap on the first frame / on change
     loaded_data = None  # (year, layer) cache key for the real-data field
     cached_field = None
-    playing = False  # starts paused: press Play/Space to run, or Step/Right to advance one month
+    view = 0  # timeline frame on screen
+    play_dir = 0  # playback: +1 forward, -1 backward, 0 stopped
+    play_acc = 0.0  # fractional months of playback carried between frames
+    run = None  # the Run being computed, if any
+    follow = True  # while running, keep showing the newest month (until the user scrubs away)
+    message, message_until = "", 0.0
+    last_time = time.perf_counter()
+
+    def set_message(text: str) -> None:
+        nonlocal message, message_until
+        message, message_until = text, time.perf_counter() + MESSAGE_S
+
+    def apply_settings_to_sliders() -> None:
+        irradiance_slider.value = settings["irradiance"]
+        tilt_slider.value = settings["axial_tilt_deg"]
+        pressure_slider.value = settings["surface_pressure_bar"]
+        for g, s in gas_sliders.items():
+            s.value = settings[f"x_{g}"]
 
     running = True
     while running:
@@ -209,10 +320,11 @@ def main():
         if actions["quit"]:
             running = False
             continue
+        now = time.perf_counter()
+        frame_dt, last_time = now - last_time, now
 
         sim_mode = mode_group.active == "simulation"
-        play_button.visible = sim_mode
-        step_button.visible = sim_mode
+        viewer.bar_visible = sim_mode
         tab_group.visible = sim_mode
         for s in planet_sliders:
             s.visible = sim_mode and tab_group.active == "planet"
@@ -222,22 +334,127 @@ def main():
         layer_group.visible = not sim_mode
 
         if sim_mode:
-            state.params["irradiance"] = irradiance_slider.value
-            state.params["axial_tilt_deg"] = tilt_slider.value
-            viewer.axis_tilt_deg = tilt_slider.value
-            state.params["surface_pressure_bar"] = pressure_slider.value
-            sync_composition(state.params, gas_sliders)
+            settings["irradiance"] = irradiance_slider.value
+            settings["axial_tilt_deg"] = tilt_slider.value
+            settings["surface_pressure_bar"] = pressure_slider.value
+            sync_composition(settings, gas_sliders)
+            state.params.update(settings)  # a run in progress picks up slider changes from its next sub-step
             if shown_style != ("sim",):
                 cmap, vmin, vmax = SIM_STYLE
                 viewer.set_cmap(cmap)
                 viewer.vmin, viewer.vmax = vmin, vmax
                 shown_style = ("sim",)
 
-            playing, months = run_controls(actions["keys"], play_button, step_button, playing)
-            for _ in range(months):
-                advance_month(grid, terrain, state)
-            # Paused before the first month has run, there's no day mean yet: show the start state.
-            field = state.fields.get("temperature_day_mean", state["temperature"])
+            # --- timeline input ---
+            last = len(timeline) - 1
+            view = bar.scrubber.value  # the scrubber may have been dragged
+            keys = actions["keys"]
+            if bar.scrubber.dragging:
+                play_dir = 0
+            if (keys.count(pygame.K_SPACE) + clicks(bar.play_fwd)) % 2:
+                play_dir = 0 if play_dir == 1 else 1
+                if play_dir == 1 and view == last:
+                    view = 0  # play from the start again
+            if clicks(bar.play_back) % 2:
+                play_dir = 0 if play_dir == -1 else -1
+                if play_dir == -1 and view == 0:
+                    view = last
+            steps = keys.count(pygame.K_RIGHT) + clicks(bar.step_fwd) - keys.count(pygame.K_LEFT) - clicks(bar.step_back)
+            if steps:
+                play_dir = 0
+                target = view + steps
+                if target > last and run is None and view == last:
+                    run, follow = Run(target - last), True  # stepping past the end computes more
+                    if state_at != view:
+                        timeline.restore(view, state)
+                        state.params.update(settings)
+                    state_at = None
+                view = min(max(target, 0), last)
+            if play_dir:
+                play_acc += play_dir * PLAY_SPEEDS[bar.speed.active] * frame_dt
+                n = int(play_acc)
+                play_acc -= n
+                view = min(max(view + n, 0), last)
+                if (play_dir == 1 and view == last) or (play_dir == -1 and view == 0):
+                    play_dir, play_acc = 0, 0.0  # reached the end it was heading for
+            else:
+                play_acc = 0.0
+
+            if clicks(bar.run):
+                if run is not None:
+                    run.cancel(state)
+                    set_message(f"Cancelled: kept {run.done} new month{'s' if run.done != 1 else ''}")
+                    run, state_at = None, len(timeline) - 1
+                else:
+                    # Run from the month on screen: anything recorded after it is replaced.
+                    dropped = timeline.truncate(view + 1)
+                    if state_at != view:
+                        timeline.restore(view, state)
+                        state.params.update(settings)
+                    months = 12 * round(bar.years.value)
+                    run, follow, state_at, play_dir = Run(months), True, None, 0
+                    if dropped:
+                        set_message(f"Replaced {dropped} later month{'s' if dropped != 1 else ''}")
+
+            if run is not None:
+                follow = follow and view == len(timeline) - 1
+                finished = run.advance(grid, terrain, state, timeline, RUN_BUDGET_S)
+                if follow:
+                    view = len(timeline) - 1
+                if finished:
+                    run, state_at = None, len(timeline) - 1
+
+            if clicks(bar.save):
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                path = timeline.save(TIMELINE_DIR / f"run_{stamp}.npz")
+                set_message(f"Saved {len(timeline) - 1} months to {path}")
+            if clicks(bar.load):
+                saved = sorted(TIMELINE_DIR.glob("*.npz"))
+                if not saved:
+                    set_message(f"No saved runs in {TIMELINE_DIR}/")
+                else:
+                    try:
+                        loaded = Timeline.load(saved[-1], grid.shape())
+                        missing = set(RECORDED_FIELDS) - set(loaded.field_names)
+                        if missing:
+                            raise ValueError(f"missing {', '.join(sorted(missing))}")
+                    except (ValueError, OSError, KeyError) as e:
+                        set_message(f"Can't load {saved[-1].name}: {e}")
+                    else:
+                        timeline, state_at, play_dir = loaded, None, 0
+                        view = len(timeline) - 1
+                        # The sliders take the loaded run's last settings, so Run continues it.
+                        for k in SLIDER_SETTINGS:
+                            if k in timeline[view].params:
+                                settings[k] = timeline[view].params[k]
+                        apply_settings_to_sliders()
+                        set_message(f"Loaded {saved[-1].name}: {len(timeline) - 1} months")
+
+            # --- bar state ---
+            last = len(timeline) - 1
+            view = min(max(view, 0), last)
+            frame = timeline[view]
+            sc = bar.scrubber
+            sc.length, sc.pending, sc.value = len(timeline), (run.total - run.done if run else 0), view
+            sc.text = f"{frame_date(frame)}   (month {view} of {last})"
+            bar.play_fwd.text = "Pause" if play_dir == 1 else "Play >>"
+            bar.play_back.text = "Pause" if play_dir == -1 else "<< Play"
+            bar.run.text = "Cancel" if run else f"Run {round(bar.years.value)} yr"
+            bar.save.enabled = bar.load.enabled = run is None
+            changed = any(abs(settings[k] - frame.params.get(k, settings[k])) > 1e-9 * max(1.0, abs(settings[k]))
+                          for k in SLIDER_SETTINGS)
+            if run is not None:
+                sc.right_text = f"Running: {run.done} / {run.total} months"
+            elif now < message_until:
+                sc.right_text = message
+            elif changed:
+                sc.right_text = "Settings differ from this month: Run to apply them from here"
+            else:
+                sc.right_text = f"{last} months recorded, {timeline.nbytes / 1e6:.0f} MB"
+
+            viewer.axis_tilt_deg = frame.params["axial_tilt_deg"]
+            sim_fields = frame.fields
+            field = sim_fields["temperature_day_mean"]
         else:
             viewer.axis_tilt_deg = EARTH_TILT_DEG  # the real data is Earth's
             layer = layer_group.active
@@ -252,17 +469,17 @@ def main():
                 cached_field = be.layers(grid, year, MONTH)[layer]
                 loaded_data = (year, layer)
             field = cached_field
+            sim_fields = None
 
         unit = unit_group.active
         hud_lines = []
         if viewer.selected_cell is not None:
-            hud_lines += tile_info(grid, terrain, state, viewer.selected_cell, sim_mode, field, layer_group.active, unit)
+            hud_lines += tile_info(grid, terrain, sim_fields, viewer.selected_cell, sim_mode, field, layer_group.active, unit)
         if sim_mode:
-            year, month, day = calendar(state)
-            hud_lines.append(f"Year {year}, {MONTH_NAMES[month]} {day}" + ("" if playing else "  (paused)"))
-            hud_lines.append(f"Sun over lat {state.params['subsolar_lat']:+.1f}")
-            if "greenhouse_emissivity" in state.params:  # set by step(); absent until the first month runs
-                hud_lines.append(f"Greenhouse eps {state.params['greenhouse_emissivity']:.3f}")
+            hud_lines.append(frame_date(frame))
+            hud_lines.append(f"Sun over lat {frame.params['subsolar_lat']:+.1f}")
+            if "greenhouse_emissivity" in frame.params:  # set by step(); absent in frame 0
+                hud_lines.append(f"Greenhouse eps {frame.params['greenhouse_emissivity']:.3f}")
         legend = legend_for(sim_mode, layer_group.active, unit, viewer.vmin, viewer.vmax)
         viewer.draw(field, hud_text="\n".join(hud_lines) or None, legend=legend)
         viewer.tick(FPS)

@@ -131,6 +131,11 @@ class GlobeViewer:
         self.button_groups: dict[str, ButtonGroup] = {}
         self.buttons: dict[str, Button] = {}
         self._panel_y = self.PANEL_PADDING  # shared layout cursor, so widgets stack in insertion order
+        # Optional bar along the bottom of the 3D viewport (e.g. a timeline). Its widgets use
+        # bar-local coordinates: (0, 0) = the bar's top-left, width viewport_w, height BAR_H. While
+        # it's shown, the globe is drawn in the area above it.
+        self.bar_widgets: dict = {}
+        self.bar_visible = False
 
         glEnable(GL_DEPTH_TEST)
         glEnable(GL_TEXTURE_2D)
@@ -151,6 +156,24 @@ class GlobeViewer:
         self.info_texture_id = glGenTextures(1)
         self._info_key = None
         self._info_size = (0, 0)
+        self.bar_texture_id = glGenTextures(1)
+
+    BAR_H = 100
+    BAR_BG_COLOR = (30, 30, 35, 255)
+
+    @property
+    def bar_height(self) -> int:
+        """Height the bottom bar takes from the viewport right now (0 when hidden)."""
+        return self.BAR_H if self.bar_visible and self.bar_widgets else 0
+
+    def add_bar_widget(self, name: str, widget):
+        """Put a widget (Slider, Button, ButtonGroup, Scrubber -- anything with handle_event(event)
+        and draw(surface, font)) in the bottom bar. Its rect must be in bar-local coordinates."""
+        self.bar_widgets[name] = widget
+        return widget
+
+    def _in_bar(self, pos: tuple) -> bool:
+        return pos[0] < self.viewport_w and pos[1] >= self.viewport_h - self.bar_height
 
     def add_slider(self, name: str, min_val: float, max_val: float, value: float, label: str,
                    log: bool = False, fmt=None) -> Slider:
@@ -245,8 +268,18 @@ class GlobeViewer:
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1)  # row width (w*3 bytes) isn't 4-byte aligned; avoid row tearing
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, np.ascontiguousarray(rgb))
 
+    def _globe_viewport(self) -> tuple:
+        """(x, y, w, h) in GL window coordinates of the area the globe is drawn in: the viewport
+        minus the bottom bar, if shown."""
+        bh = self.bar_height
+        return (0, bh, self.viewport_w, self.viewport_h - bh)
+
     def _draw_globe(self) -> None:
-        glViewport(0, 0, self.viewport_w, self.viewport_h)
+        x, y, w, h = self._globe_viewport()
+        glViewport(x, y, w, h)
+        glMatrixMode(GL_PROJECTION)
+        glLoadIdentity()
+        gluPerspective(45, w / h, 0.1, 50.0)
         glMatrixMode(GL_MODELVIEW)
         glLoadIdentity()
         glTranslatef(0.0, 0.0, -6.0)
@@ -350,7 +383,7 @@ class GlobeViewer:
             return None
         win_x = pos[0]
         win_y = self.viewport_h - pos[1]  # pygame y runs down, GL window y runs up
-        viewport = (0, 0, self.viewport_w, self.viewport_h)
+        viewport = self._globe_viewport()
         near = np.array(gluUnProject(win_x, win_y, 0.0, self._globe_modelview, self._globe_projection, viewport))
         far = np.array(gluUnProject(win_x, win_y, 1.0, self._globe_modelview, self._globe_projection, viewport))
         hit = ray_sphere_hit(near, far - near, self.radius)
@@ -388,6 +421,15 @@ class GlobeViewer:
             button.draw(panel_surf, self.font)
         self._upload_overlay(self.panel_texture_id, panel_surf)
         self._draw_overlay(self.panel_texture_id, self.viewport_w, 0, self.panel_width, self.viewport_h)
+
+    def _draw_bar(self) -> None:
+        surf = pygame.Surface((self.viewport_w, self.BAR_H), pygame.SRCALPHA)
+        surf.fill(self.BAR_BG_COLOR)
+        pygame.draw.line(surf, (70, 70, 78), (0, 0), (self.viewport_w, 0))
+        for widget in self.bar_widgets.values():
+            widget.draw(surf, self.font)
+        self._upload_overlay(self.bar_texture_id, surf)
+        self._draw_overlay(self.bar_texture_id, 0, 0, self.viewport_w, self.BAR_H)
 
     def _upload_overlay(self, texture_id, surf: pygame.Surface) -> None:
         """Upload a pygame RGBA surface as a texture, for _draw_overlay."""
@@ -481,7 +523,7 @@ class GlobeViewer:
             self._legend_key = key
         w, h = self._legend_size
         x0 = self.viewport_w - w - self.LEGEND_MARGIN
-        self._draw_overlay(self.legend_texture_id, x0, self.LEGEND_MARGIN, w, h)
+        self._draw_overlay(self.legend_texture_id, x0, self.bar_height + self.LEGEND_MARGIN, w, h)
 
     def draw(self, field: np.ndarray, hud_text: Optional[str] = None, legend: Optional[dict] = None) -> None:
         """Render one frame. hud_text (newline-separated) is shown in a box at the viewport's
@@ -497,6 +539,8 @@ class GlobeViewer:
             self._draw_legend(legend)
         if hud_text:
             self._draw_info(hud_text)
+        if self.bar_height:
+            self._draw_bar()
         if self.panel_width:
             self._draw_panel()
 
@@ -527,9 +571,16 @@ class GlobeViewer:
                     group.handle_event(panel_event)
                 for button in self.buttons.values():
                     button.handle_event(panel_event)
+            # Same idea for the bottom bar: bar-local coords put anything above it at negative y.
+            # Every event is forwarded (not just ones inside it) so a drag released elsewhere ends.
+            if self.bar_height:
+                bar_event = self._translate_to_bar(event)
+                for widget in self.bar_widgets.values():
+                    widget.handle_event(bar_event)
 
-            # Only start orbiting on a press that lands inside the 3D viewport, not the panel.
-            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[0] < self.viewport_w:
+            # Only start orbiting on a press that lands on the globe's area, not the panel or bar.
+            if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and event.pos[0] < self.viewport_w
+                    and not self._in_bar(event.pos)):
                 self.dragging = True
                 self.last_mouse = event.pos
                 self.press_pos = event.pos
@@ -552,7 +603,7 @@ class GlobeViewer:
         # Re-picked every frame, not just on motion, so the highlight follows the globe when it
         # rotates under a still cursor. Off while orbiting, so a drag doesn't paint a trail.
         mouse = pygame.mouse.get_pos()
-        if self.dragging or not pygame.mouse.get_focused() or mouse[0] >= self.viewport_w:
+        if self.dragging or not pygame.mouse.get_focused() or mouse[0] >= self.viewport_w or self._in_bar(mouse):
             self.hovered_cell = None
         else:
             self.hovered_cell = self.pick_cell(mouse)
@@ -564,6 +615,13 @@ class GlobeViewer:
             return event
         x, y = event.pos
         return pygame.event.Event(event.type, {**event.dict, "pos": (x - self.viewport_w, y)})
+
+    def _translate_to_bar(self, event: pygame.event.Event) -> pygame.event.Event:
+        """Bar widgets are bar-local; shift window-space mouse events by the bar's y offset."""
+        if not hasattr(event, "pos"):
+            return event
+        x, y = event.pos
+        return pygame.event.Event(event.type, {**event.dict, "pos": (x, y - (self.viewport_h - self.BAR_H))})
 
     def tick(self, fps: int = 30) -> None:
         self.clock.tick(fps)
