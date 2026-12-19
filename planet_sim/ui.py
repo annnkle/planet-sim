@@ -1,3 +1,5 @@
+import math
+
 import pygame
 
 
@@ -8,22 +10,32 @@ class Slider:
     HANDLE_COLOR = (230, 230, 230)
     HANDLE_RADIUS = 7
 
-    def __init__(self, rect: pygame.Rect, min_val: float, max_val: float, value: float, label: str):
+    def __init__(self, rect: pygame.Rect, min_val: float, max_val: float, value: float, label: str,
+                 log: bool = False, fmt=None):
         self.rect = rect  # the horizontal track
         self.min_val = min_val
         self.max_val = max_val
         self.value = value
         self.label = label
+        self.log = log  # track position is linear in log10(value): for quantities spanning decades
+        self.fmt = fmt or (lambda v: f"{v:.1f}")  # value -> text shown under the track
         self.dragging = False
         self.visible = True  # when False, ignored by handle_event/draw -- lets a caller show/hide per mode
+
+    def _to_axis(self, v: float) -> float:
+        return math.log10(v) if self.log else v
 
     def _value_from_x(self, x: int) -> float:
         frac = (x - self.rect.left) / self.rect.width
         frac = min(1.0, max(0.0, frac))
-        return self.min_val + frac * (self.max_val - self.min_val)
+        lo, hi = self._to_axis(self.min_val), self._to_axis(self.max_val)
+        a = lo + frac * (hi - lo)
+        return 10.0**a if self.log else a
 
     def _handle_x(self) -> int:
-        frac = (self.value - self.min_val) / (self.max_val - self.min_val)
+        lo, hi = self._to_axis(self.min_val), self._to_axis(self.max_val)
+        v = min(max(self.value, self.min_val), self.max_val)
+        frac = (self._to_axis(v) - lo) / (hi - lo)
         return int(self.rect.left + frac * self.rect.width)
 
     def handle_event(self, event: pygame.event.Event) -> bool:
@@ -54,7 +66,7 @@ class Slider:
         label_surf = font.render(self.label, True, (255, 255, 255))
         surface.blit(label_surf, (self.rect.left, self.rect.top - 18))
 
-        value_surf = font.render(f"{self.value:.1f}", True, (255, 255, 255))
+        value_surf = font.render(self.fmt(self.value), True, (255, 255, 255))
         surface.blit(value_surf, (self.rect.left, self.rect.bottom + 4))
 
 

@@ -15,6 +15,10 @@ class State:
         self.fields: dict[str, np.ndarray] = {}
         self.params: dict[str, float] = {}  # scalar global knobs, e.g. solar irradiance -- not per-cell
         self.tick: int = 0
+        # Derived arrays that are expensive to rebuild and only change when some inputs do (e.g.
+        # per-cell coefficients that depend on params and dt). Owners store a key alongside the
+        # value and recompute on mismatch. Not part of the physical state.
+        self.cache: dict = {}
 
     def add_field(self, name: str, fill_value: float = 0.0) -> np.ndarray:
         field = self.grid.new_field(fill_value)

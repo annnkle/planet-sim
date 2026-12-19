@@ -148,14 +148,19 @@ class GlobeViewer:
         self.legend_texture_id = glGenTextures(1)
         self._legend_key = None  # what the uploaded legend texture shows, to skip rebuilding it
         self._legend_size = (0, 0)
+        self.info_texture_id = glGenTextures(1)
+        self._info_key = None
+        self._info_size = (0, 0)
 
-    def add_slider(self, name: str, min_val: float, max_val: float, value: float, label: str) -> Slider:
-        """Placeholder control panel widget -- reads self.sliders[name].value, wires to no physics.
-        Rect is in panel-local pixel coordinates (0,0 = panel's top-left), not window coordinates."""
+    def add_slider(self, name: str, min_val: float, max_val: float, value: float, label: str,
+                   log: bool = False, fmt=None) -> Slider:
+        """Control panel slider -- read self.sliders[name].value. log=True for a log10 track;
+        fmt formats the value shown under it. Rect is in panel-local pixel coordinates (0,0 =
+        panel's top-left), not window coordinates."""
         track_w = self.panel_width - 2 * self.PANEL_PADDING
         x = self.PANEL_PADDING
         y = self._panel_y + 24
-        slider = Slider(pygame.Rect(x, y, track_w, 4), min_val, max_val, value, label)
+        slider = Slider(pygame.Rect(x, y, track_w, 4), min_val, max_val, value, label, log=log, fmt=fmt)
         self.sliders[name] = slider
         self._panel_y = y + self.SLIDER_ROW_H - 24
         return slider
@@ -171,6 +176,16 @@ class GlobeViewer:
         self.button_groups[name] = group
         self._panel_y = y + group.height + 20
         return group
+
+    def layout_mark(self) -> int:
+        """Current position of the panel's layout cursor (widgets are stacked top-down in the
+        order they're added). With layout_reset, lets widget sets that are never shown at the
+        same time -- e.g. per-mode or per-tab -- occupy the same space."""
+        return self._panel_y
+
+    def layout_reset(self, mark: int) -> None:
+        """Move the layout cursor back to a layout_mark(); the next widget is placed there."""
+        self._panel_y = mark
 
     BUTTON_GAP = 6
 
@@ -343,7 +358,26 @@ class GlobeViewer:
             return None
         return self.grid.cell_at(*point_to_latlon(hit))
 
-    def _draw_panel(self, hud_text: Optional[str] = None) -> None:
+    def _draw_info(self, text: str) -> None:
+        """Multi-line text box in the 3D viewport's top-left corner (tile info, date). Rebuilt only
+        when the text changes."""
+        if text != self._info_key:
+            lines = [self.font.render(line, True, (255, 255, 255)) for line in text.split("\n")]
+            pad = self.LEGEND_PAD
+            w = max(s.get_width() for s in lines) + 2 * pad
+            h = len(lines) * self.TEXT_LINE_H + 2 * pad - (self.TEXT_LINE_H - lines[0].get_height())
+            surf = pygame.Surface((w, h), pygame.SRCALPHA)
+            surf.fill(self.LEGEND_BG_COLOR)
+            for k, s in enumerate(lines):
+                surf.blit(s, (pad, pad + k * self.TEXT_LINE_H))
+            self._upload_overlay(self.info_texture_id, surf)
+            self._info_size = (w, h)
+            self._info_key = text
+        w, h = self._info_size
+        m = self.LEGEND_MARGIN
+        self._draw_overlay(self.info_texture_id, m, self.viewport_h - h - m, w, h)
+
+    def _draw_panel(self) -> None:
         panel_surf = pygame.Surface((self.panel_width, self.viewport_h), pygame.SRCALPHA)
         panel_surf.fill(self.PANEL_BG_COLOR)
         for slider in self.sliders.values():
@@ -352,13 +386,6 @@ class GlobeViewer:
             group.draw(panel_surf, self.font)
         for button in self.buttons.values():
             button.draw(panel_surf, self.font)
-        if hud_text:
-            # font.render can't do newlines: stack the lines up from the panel's bottom edge
-            lines = hud_text.split("\n")
-            y = self.viewport_h - 24 - (len(lines) - 1) * self.TEXT_LINE_H
-            for line in lines:
-                panel_surf.blit(self.font.render(line, True, (255, 255, 255)), (self.PANEL_PADDING, y))
-                y += self.TEXT_LINE_H
         self._upload_overlay(self.panel_texture_id, panel_surf)
         self._draw_overlay(self.panel_texture_id, self.viewport_w, 0, self.panel_width, self.viewport_h)
 
@@ -457,7 +484,8 @@ class GlobeViewer:
         self._draw_overlay(self.legend_texture_id, x0, self.LEGEND_MARGIN, w, h)
 
     def draw(self, field: np.ndarray, hud_text: Optional[str] = None, legend: Optional[dict] = None) -> None:
-        """Render one frame. legend, if given, is {"title": str, "ticks": [(native_value, label)]}:
+        """Render one frame. hud_text (newline-separated) is shown in a box at the viewport's
+        top-left. legend, if given, is {"title": str, "ticks": [(native_value, label)]}:
         the caller decides units and labels, the viewer places ticks on its own vmin..vmax scale."""
         self._update_texture(field)
         total_w = self.viewport_w + self.panel_width
@@ -467,8 +495,10 @@ class GlobeViewer:
         self._draw_globe()
         if legend is not None and self.vmin is not None and self.vmax is not None:
             self._draw_legend(legend)
+        if hud_text:
+            self._draw_info(hud_text)
         if self.panel_width:
-            self._draw_panel(hud_text)
+            self._draw_panel()
 
         pygame.display.flip()
 

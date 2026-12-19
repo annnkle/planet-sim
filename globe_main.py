@@ -9,7 +9,17 @@ Flip between them with the Mode buttons in the panel. A flat-map equivalent is p
 import numpy as np
 import pygame
 
-from sim.model import DAYS_PER_MONTH, MONTH_NAMES, SECONDS_PER_DAY, calendar, setup_world, step
+from sim.model import (
+    DAYS_PER_MONTH,
+    GASES,
+    MIN_FRACTION,
+    MONTH_NAMES,
+    SECONDS_PER_DAY,
+    calendar,
+    normalize_composition,
+    setup_world,
+    step,
+)
 from reference_data.climate_data import BerkeleyEarthTemperature
 from planet_sim.grid import Grid
 from planet_sim.globe_viewer import GlobeViewer
@@ -73,6 +83,33 @@ def run_controls(keys: list, play_button, step_button, playing: bool) -> tuple:
     return playing, (steps if steps else int(playing))
 
 
+GAS_LABELS = {"N2": "N2 nitrogen", "O2": "O2 oxygen", "Ar": "Ar argon", "CO2": "CO2 carbon dioxide",
+              "CH4": "CH4 methane", "H2O": "H2O water vapour"}
+
+
+def format_fraction(x: float) -> str:
+    """Mole fraction as %, ppm or ppb, whichever reads naturally."""
+    if x >= 1e-3:
+        return f"{x * 100:.3g} %"
+    if x >= 1e-6:
+        return f"{x * 1e6:.3g} ppm"
+    return f"{x * 1e9:.3g} ppb"
+
+
+def sync_composition(params: dict, gas_sliders: dict) -> None:
+    """If a gas slider was moved, take its value, renormalize the mixture to sum to 1 (the other
+    gases keep their mutual proportions) and push the result back into params and every slider."""
+    moved = {g: abs(np.log10(s.value) - np.log10(params[f"x_{g}"])) for g, s in gas_sliders.items()}
+    changed = max(moved, key=moved.get)
+    if moved[changed] < 1e-9:
+        return
+    fractions = {g: params[f"x_{g}"] for g in GASES}
+    fractions[changed] = gas_sliders[changed].value
+    for g, x in normalize_composition(fractions, changed).items():
+        params[f"x_{g}"] = x
+        gas_sliders[g].value = x
+
+
 def field_units(sim_mode: bool, layer: str) -> tuple:
     """(native unit, is a difference) of the field on the globe: the sim works in K; the Berkeley
     Earth layers are in C, and the anomaly layer is a difference from the baseline."""
@@ -105,6 +142,7 @@ def tile_info(grid, terrain, state, cell, sim_mode, field, layer, unit="K") -> l
         if "temperature_day_mean" in state.fields:
             lines.append(f"Temp (day mean): {format_temp(c.temperature_day_mean, native, unit)}")
         lines.append(f"Temp (12:00 UTC): {format_temp(c.temperature, native, unit)}")
+        lines.append(f"Air temp (12:00 UTC): {format_temp(c.air_temperature, native, unit)}")
     else:
         value = field[i, j]
         label = "Temperature" if layer == "nominal" else f"Temp {layer}"
@@ -124,15 +162,37 @@ def main():
         "mode", options=["simulation", "real_data"], active="simulation", label="Mode"
     )
     unit_group = viewer.add_button_group("units", options=list(UNITS), active="K", label="Units", horizontal=True)
+    below_shared = viewer.layout_mark()  # Simulation and Real Data widgets share the space below here
+
+    # --- Simulation widgets ---
     play_button, step_button = viewer.add_button_row(
         "Run  (Space / Right arrow)", [("play", "Play"), ("step", "Step +1 month")]
     )
+    tab_group = viewer.add_button_group("tab", options=["planet", "atmosphere"], active="planet", label="Settings", horizontal=True)
+    below_tabs = viewer.layout_mark()  # each tab's sliders start here
     irradiance_slider = viewer.add_slider(
         "irradiance", min_val=800.0, max_val=1800.0, value=state.params["irradiance"], label="Solar irradiance (W/m^2)"
     )
     tilt_slider = viewer.add_slider(
         "axial_tilt", min_val=0.0, max_val=180.0, value=state.params["axial_tilt_deg"], label="Axial tilt (deg)"
     )
+    planet_sliders = [irradiance_slider, tilt_slider]
+    viewer.layout_reset(below_tabs)
+    pressure_slider = viewer.add_slider(
+        "pressure", min_val=0.0, max_val=10.0, value=state.params["surface_pressure_bar"],
+        label="Surface pressure", fmt=lambda v: f"{v:.2f} bar",
+    )
+    gas_sliders = {
+        gas: viewer.add_slider(
+            f"x_{gas}", min_val=MIN_FRACTION, max_val=1.0, value=state.params[f"x_{gas}"],
+            label=f"{GAS_LABELS[gas]}  (log scale)", log=True, fmt=format_fraction,
+        )
+        for gas in GASES
+    }
+    atmosphere_sliders = [pressure_slider, *gas_sliders.values()]
+
+    # --- Real Data widgets ---
+    viewer.layout_reset(below_shared)
     year_slider = viewer.add_slider("year", min_val=be.year_min, max_val=be.year_max, value=be.year_max, label="Year")
     layer_group = viewer.add_button_group(
         "layer", options=["nominal", "anomaly", "baseline"], active="nominal", label="Layer"
@@ -151,10 +211,13 @@ def main():
             continue
 
         sim_mode = mode_group.active == "simulation"
-        irradiance_slider.visible = sim_mode
-        tilt_slider.visible = sim_mode
         play_button.visible = sim_mode
         step_button.visible = sim_mode
+        tab_group.visible = sim_mode
+        for s in planet_sliders:
+            s.visible = sim_mode and tab_group.active == "planet"
+        for s in atmosphere_sliders:
+            s.visible = sim_mode and tab_group.active == "atmosphere"
         year_slider.visible = not sim_mode
         layer_group.visible = not sim_mode
 
@@ -162,6 +225,8 @@ def main():
             state.params["irradiance"] = irradiance_slider.value
             state.params["axial_tilt_deg"] = tilt_slider.value
             viewer.axis_tilt_deg = tilt_slider.value
+            state.params["surface_pressure_bar"] = pressure_slider.value
+            sync_composition(state.params, gas_sliders)
             if shown_style != ("sim",):
                 cmap, vmin, vmax = SIM_STYLE
                 viewer.set_cmap(cmap)
@@ -196,6 +261,8 @@ def main():
             year, month, day = calendar(state)
             hud_lines.append(f"Year {year}, {MONTH_NAMES[month]} {day}" + ("" if playing else "  (paused)"))
             hud_lines.append(f"Sun over lat {state.params['subsolar_lat']:+.1f}")
+            if "greenhouse_emissivity" in state.params:  # set by step(); absent until the first month runs
+                hud_lines.append(f"Greenhouse eps {state.params['greenhouse_emissivity']:.3f}")
         legend = legend_for(sim_mode, layer_group.active, unit, viewer.vmin, viewer.vmax)
         viewer.draw(field, hud_text="\n".join(hud_lines) or None, legend=legend)
         viewer.tick(FPS)
