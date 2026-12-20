@@ -1,5 +1,6 @@
 import numpy as np
 
+from planet_sim.diffusion import ImplicitDiffusion
 from planet_sim.grid import Grid
 from planet_sim.state import State
 from planet_sim.terrain import Terrain
@@ -76,11 +77,11 @@ EARTH_FRACTIONS = normalize_composition(EARTH_COMPOSITION)
 GREENHOUSE_SHARE = {"H2O": 0.65, "CO2": 0.30, "CH4": 0.05}  # rough split of Earth's clear-sky greenhouse
 LOG_SATURATION = 10.0  # f(r) = ln(1 + b r) / ln(1 + b): ~linear for traces, logarithmic for large r
 # Calibrated so Earth's composition gives an annual global-mean surface temperature of ~288 K in
-# this model (eps = 0.79, close to the textbook one-layer 0.78), with the sensible heat
-# exchange, lapse-rate offset and sea-ice albedo below (mean albedo ~0.20, sea ice on ~14% of
-# the surface vs Earth's ~7%: with no heat transport between tiles, polar seas freeze more).
-# Recalibrate if the constants below change.
-TAU_EARTH = 1.556
+# this model (eps = 0.72), with the sensible heat exchange, lapse-rate offset, sea-ice albedo,
+# air heat transport and water cycle (soil moisture included) below (sea ice on ~6.5% of the
+# surface vs Earth's ~5%). Lower than the textbook one-layer 0.78 because there are no clouds,
+# so the planet reflects less sunlight. Recalibrate if the constants below change.
+TAU_EARTH = 1.28
 # Ground-air sensible heat exchange coefficient at Earth's surface pressure, W/(m^2 K): the
 # typical bulk value rho * cp * C_H * U (~1.2 kg/m3 * 1004 J/kg/K * ~1.3e-3 * ~10 m/s ~ 15).
 # Scaled by pressure / Earth's in step(), since it is proportional to air density.
@@ -99,6 +100,48 @@ ICE_ALBEDO = 0.6  # sea ice ~0.5-0.7
 ICE_T_NONE = 273.15
 ICE_T_FULL = 263.15
 ICE_RESPONSE_DAYS = 10.0  # time constant of the smoothed temperature ice cover follows
+
+
+PLANET_RADIUS_M = 6.371e6
+# Eddy diffusivity of the air layer's horizontal heat transport, m^2/s. Energy-balance models
+# fit Earth with D ~ 0.4-0.5 W/(m^2 K) in d/dx(D (1-x^2) dT/dx), x = sin(lat), which is
+# kappa = D R^2 / C_air ~ 2e6 m^2/s for a 1-bar column.
+AIR_DIFFUSIVITY = 2.0e6
+TRANSPORT_INTERVAL_S = SECONDS_PER_DAY  # step() applies transport once per this much sim time
+
+# Water cycle, per column: open water and wet soil evaporate into the air layer's water vapour,
+# vapour above a critical relative humidity rains out, and the latent heat moves with it (taken
+# from the surface on evaporation, given to the air on condensation). Land stores water in a
+# soil "bucket" (Manabe 1969): rain fills it, evaporation drains it, and what overflows runs off
+# to the sea (which never runs dry). No snowpack: cold-season land rain goes into the soil too.
+LATENT_HEAT_J_PER_KG = 2.5e6  # of vaporization, near 0-20 C
+# Water vapour is concentrated low down (scale height ~2 km vs ~8 km for air), so the column's
+# vapour capacity is the near-surface saturation specific humidity times this fraction of the
+# column's air mass. Gives ~40 kg/m^2 at saturation over the tropics, ~5 over the poles.
+VAPOUR_SCALE = 0.25
+# Bulk evaporation coefficient rho * C_E * U, kg/(m^2 s), at Earth's pressure (~1.2 kg/m3 *
+# 1.3e-3 * 10 m/s): E = coeff * (q_sat(sea surface) - q_air). Scaled with air density (pressure).
+EVAPORATION_COEFF_EARTH = 0.0156
+RAIN_RH = 0.8  # relative humidity of the column above which vapour rains out
+SOIL_CAPACITY_MM = 150.0  # water a land tile's soil holds, kg/m^2 (= mm); the bucket's size
+SOIL_WET = 0.75  # soil evaporates freely above this fraction of capacity, proportionally less below
+RAIN_TIMESCALE_S = SECONDS_PER_DAY  # e-folding time for the excess above RAIN_RH to rain out
+VAPOUR_DIFFUSIVITY = AIR_DIFFUSIVITY  # eddies mix vapour like heat, m^2/s
+
+
+def saturation_specific_humidity(T: np.ndarray, pressure_pa: float) -> np.ndarray:
+    """Saturation specific humidity, kg/kg, over water at temperature T (K) and air pressure
+    pressure_pa: Bolton's (1980) fit to the Clausius-Clapeyron relation for the saturation
+    vapour pressure, e_s = 611.2 exp(17.67 (T - 273.15) / (T - 29.65)) Pa, then
+    q = 0.622 e / (p - 0.378 e). e is capped below p, so it stays finite as T nears boiling."""
+    e_s = 611.2 * np.exp(17.67 * (T - 273.15) / (T - 29.65))
+    e = np.minimum(e_s, 0.99 * pressure_pa)
+    return 0.622 * e / (pressure_pa - 0.378 * e)
+
+
+def vapour_capacity(T: np.ndarray, pressure_pa: float) -> np.ndarray:
+    """Column water vapour at saturation, kg/m^2, for near-surface air temperature T (K)."""
+    return saturation_specific_humidity(T, pressure_pa) * (pressure_pa / GRAVITY) * VAPOUR_SCALE
 
 
 def ice_fraction(temperature_smoothed: np.ndarray, land_mask: np.ndarray) -> np.ndarray:
@@ -158,6 +201,15 @@ def setup_world(grid: Grid) -> tuple:
     # Surface temperature smoothed over ICE_RESPONSE_DAYS: what ice cover follows, so it tracks
     # the weather and seasons but not the day-night swing. Part of the state a run resumes from.
     state.add_field("temperature_smoothed", fill_value=288.0)
+    # Water vapour in each column, kg/m^2 (= mm of liquid water if it all rained out). Starts at
+    # 70% of saturation for the starting air temperature. Part of the state a run resumes from.
+    state["water_vapour"] = 0.7 * vapour_capacity(state["air_temperature"], 1.013 * PA_PER_BAR)
+    state.add_field("precipitation")  # kg/(m^2 s), this step's rain (x 86400 = mm/day)
+    state.add_field("evaporation")  # kg/(m^2 s)
+    state.add_field("runoff")  # kg/(m^2 s), land water overflowing the soil bucket
+    # Soil water in each land tile's bucket, kg/m^2 (= mm); 0 at sea. Starts half full. Part of
+    # the state a run resumes from.
+    state["soil_moisture"] = np.where(terrain.land_mask, 0.5 * SOIL_CAPACITY_MM, 0.0)
 
     state.params["irradiance"] = 1361.0  # W/m^2, solar constant -- also wired to a UI slider
     state.params["axial_tilt_deg"] = 23.44  # degrees, Earth's obliquity -- wired to a UI slider
@@ -181,6 +233,8 @@ def setup_world(grid: Grid) -> tuple:
     state.params["subsolar_lat"] = 0.0  # degrees; set from the date and axial tilt by step()
     # how fast the subsolar point sweeps in longitude, per second of sim time (dt is in seconds)
     state.params["rotation_deg_per_s"] = 360.0 / SECONDS_PER_DAY
+    # sim seconds since step() last applied horizontal transport (it runs once per interval)
+    state.params["transport_elapsed_s"] = 0.0
     # J / (m^2 K): land's is a thin, poorly-mixed thermal skin; water's is a much deeper,
     # turbulently-mixed layer -- placeholders, refine as more mechanisms get added.
     state["heat_capacity"] = np.where(terrain.land_mask, 2.0e5, 4.2e7)  # surface; the air's is below
@@ -190,9 +244,9 @@ def setup_world(grid: Grid) -> tuple:
 
 
 def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
-    """One physics tick: no atmosphere, so nothing moves between cells -- Grid.roll_x /
-    Grid.divergence aren't needed for this milestone, every cell updates independently.
-    """
+    """One physics tick of dt seconds. Steps 1-6 and 8 update each column on its own; step 7
+    moves heat and water vapour between neighbouring columns of the air layer (once per
+    TRANSPORT_INTERVAL_S)."""
     # 1. advance the clock and the sun. Longitude: the planet's spin, wrapped to (-180, 180] to
     # match Grid's convention. Latitude: the seasons -- the solar declination for today's date.
     p = state.params
@@ -294,7 +348,97 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
     else:
         state["sensible_heat_flux"] = grid.new_field(0.0)
 
-    # 6. the smoothed surface temperature ice cover follows: an exponential moving average with
+    # 6. water cycle, per column (constants and assumptions next to LATENT_HEAT_J_PER_KG).
+    #   evaporation  E = coeff * wetness * max(q_sat(Ts) - q_air, 0)            kg/(m^2 s)
+    #                wetness: open sea 1 - ice cover; land min(1, soil / (SOIL_WET * capacity))
+    #                (the "bucket" model), never more than the soil holds
+    #   rain         the vapour above RAIN_RH * capacity(Ta), removed with e-folding time
+    #                RAIN_TIMESCALE_S (exactly: a fraction 1 - exp(-dt/tau) of it per step)
+    #   soil         land rain fills the bucket; above SOIL_CAPACITY_MM it runs off (to the sea)
+    #   latent heat  the surface loses L*E, the air gains L*P
+    # q_air = vapour / (column air mass * VAPOUR_SCALE), consistent with vapour_capacity().
+    # Evaporative cooling is implicit in Ts: land's thermal skin is so thin that a forward step
+    # (stability number dt * L * dE/dTs / Cs ~ 3.4 for wet land at 6 h) would oscillate. E is
+    # linearized about this step's Ts and solved together with the cooling it causes, and the
+    # same E is applied to the vapour, so Cs*Ts + Ca*Ta + L*vapour is still conserved exactly.
+    p_pa = p["surface_pressure_bar"] * PA_PER_BAR
+    if p_pa > 0.0:
+        Ts = state["temperature"]
+        Ta = state["air_temperature"]
+        vapour = state["water_vapour"]
+        soil = state["soil_moisture"]
+        land = terrain.land_mask
+        column = p_pa / GRAVITY * VAPOUR_SCALE
+        wetness = np.where(land, np.minimum(1.0, soil / (SOIL_WET * SOIL_CAPACITY_MM)), 1.0 - ice)
+        coeff = EVAPORATION_COEFF_EARTH * p["surface_pressure_bar"] / P_EARTH_BAR * wetness
+        q_s = saturation_specific_humidity(Ts, p_pa)
+        deficit = q_s - vapour / column
+        evaporating = deficit > 0.0
+        # E(Ts + dT) ~ E0 + E' dT, with d(q_sat)/dT from Bolton's fit; then
+        # Cs dT = -L (E0 + E' dT) dt  ->  dT = -L E0 dt / (Cs + L E' dt)
+        e0 = np.where(evaporating, coeff * deficit, 0.0)
+        e_slope = np.where(evaporating, coeff * q_s * (17.67 * 243.5) / np.square(Ts - 29.65), 0.0)
+        dT = -LATENT_HEAT_J_PER_KG * e0 * dt / (Cs + LATENT_HEAT_J_PER_KG * e_slope * dt)
+        evap = np.maximum(e0 + e_slope * dT, 0.0)
+        # land can't evaporate more than its soil holds
+        evap = np.where(land, np.minimum(evap, soil / dt), evap)
+        vapour = vapour + evap * dt
+        Ts = Ts - LATENT_HEAT_J_PER_KG * evap * dt / Cs
+        soil = soil - np.where(land, evap * dt, 0.0)
+
+        excess = np.maximum(vapour - RAIN_RH * vapour_capacity(Ta, p_pa), 0.0)
+        rain = excess * (1.0 - np.exp(-dt / RAIN_TIMESCALE_S))  # kg/m^2 this step
+        vapour = vapour - rain
+        Ta = Ta + LATENT_HEAT_J_PER_KG * rain / C_air
+        soil = soil + np.where(land, rain, 0.0)
+        runoff = np.maximum(soil - SOIL_CAPACITY_MM, 0.0)
+        soil = soil - runoff
+
+        state["temperature"] = Ts
+        state["air_temperature"] = Ta
+        state["water_vapour"] = vapour
+        state["soil_moisture"] = soil
+        state["evaporation"] = evap
+        state["precipitation"] = rain / dt
+        state["runoff"] = runoff / dt
+    else:  # no air, no vapour; the soil keeps what it has
+        state["water_vapour"] = grid.new_field(0.0)
+        state["evaporation"] = grid.new_field(0.0)
+        state["precipitation"] = grid.new_field(0.0)
+        state["runoff"] = grid.new_field(0.0)
+
+    # 7. horizontal heat transport in the air layer: large-scale eddies (weather systems) mix
+    # heat down temperature gradients, modelled as diffusion with diffusivity AIR_DIFFUSIVITY,
+    #   C_air A dTa/dt = -div(F),   F = C_air kappa (L/d) (Ta_here - Ta_neighbour) across each edge.
+    # Solved implicitly (planet_sim.diffusion: stable at any step, conserves heat exactly) and
+    # applied once per TRANSPORT_INTERVAL_S over the whole interval, which is ~4x cheaper than
+    # every sub-step and plenty for a process acting over days. The surface feels it through
+    # step 5's exchange with the air. Fluxes are kept as W per edge on the grid's edge arrays
+    # (east > 0 eastward, north > 0 northward), averaged over the interval.
+    p["transport_elapsed_s"] = p.get("transport_elapsed_s", 0.0) + dt
+    if p["transport_elapsed_s"] >= TRANSPORT_INTERVAL_S * (1.0 - 1e-9):
+        interval = p["transport_elapsed_s"]
+        p["transport_elapsed_s"] = 0.0
+        if p["surface_pressure_bar"] > 0.0:
+            solver = state.cache.get("diffusion")
+            if solver is None:
+                solver = state.cache["diffusion"] = ImplicitDiffusion(grid, PLANET_RADIUS_M)
+            C_uniform = float(C_air.flat[0])  # the solver assumes one air heat capacity everywhere
+            Ta_new, east, north = solver.step(state["air_temperature"], AIR_DIFFUSIVITY, interval, C_uniform)
+            state["air_temperature"] = Ta_new
+            state["air_heat_flux_east"] = east
+            state["air_heat_flux_north"] = north
+            # Water vapour is mixed the same way (its own solver: the factorization is cached
+            # per diffusivity). Fluxes in kg/s per edge.
+            vsolver = state.cache.get("diffusion_vapour")
+            if vsolver is None:
+                vsolver = state.cache["diffusion_vapour"] = ImplicitDiffusion(grid, PLANET_RADIUS_M)
+            W_new, east, north = vsolver.step(state["water_vapour"], VAPOUR_DIFFUSIVITY, interval, 1.0)
+            state["water_vapour"] = W_new
+            state["vapour_flux_east"] = east
+            state["vapour_flux_north"] = north
+
+    # 8. the smoothed surface temperature ice cover follows: an exponential moving average with
     # time constant ICE_RESPONSE_DAYS, updated exactly for any dt. At 10 days the day-night
     # swing reaches it at ~2% of its amplitude, so ice doesn't flicker on and off each day.
     keep = np.exp(-dt / (ICE_RESPONSE_DAYS * SECONDS_PER_DAY))

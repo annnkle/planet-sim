@@ -47,6 +47,49 @@ class Grid:
             lon_c + dlon / 2,
         )
 
+    # --- geometry on a sphere of the given radius (metres) ----------------------------------
+    # Every quantity depends on latitude only, so each is returned per row, shaped (H, 1) or
+    # (H+1, 1), and broadcasts against (H, W) / (H+1, W) arrays. Cells follow cell_bounds():
+    # rows are 180/(H-1) deg apart, so the two pole rows are half-height wedges around the pole.
+
+    def lat_edges(self) -> np.ndarray:
+        """Latitudes (deg) of the H+1 row boundaries, south to north: -90, then halfway between
+        consecutive row centers, then 90."""
+        dlat = 180.0 / (self.height - 1)
+        inner = -90.0 + dlat * (np.arange(1, self.height) - 0.5)
+        return np.concatenate(([-90.0], inner, [90.0]))
+
+    def cell_area(self, radius: float) -> np.ndarray:
+        """Area of each row's cells, m^2, (H, 1). Sums to 4 pi R^2 over the grid."""
+        s = np.sin(np.radians(self.lat_edges()))
+        dlon = 2.0 * np.pi / self.width
+        return (radius**2 * dlon * (s[1:] - s[:-1]))[:, None]
+
+    def east_edges(self, radius: float) -> tuple:
+        """(length, distance) of each row's east-west boundaries, m, each (H, 1): length of the
+        boundary between a cell and its east neighbour (a meridian segment), and the distance
+        between their centres along the parallel. The distance uses the row's mean cos(lat),
+        not cos at its centre -- at the pole rows that is 0 while the wedges' centres are not."""
+        lat = np.radians(self.lat_edges())
+        dlon = 2.0 * np.pi / self.width
+        length = radius * (lat[1:] - lat[:-1])
+        mean_cos = (np.sin(lat[1:]) - np.sin(lat[:-1])) / (lat[1:] - lat[:-1])
+        return length[:, None], (radius * dlon * mean_cos)[:, None]
+
+    def north_edges(self, radius: float) -> tuple:
+        """(length, distance) of the H+1 north-south boundaries, m, each (H+1, 1), indexed like
+        new_north_flux (row i = boundary between rows i-1 and i): length of the parallel segment
+        and the distance between the two row centres along the meridian. Both are 0 at the pole
+        boundaries (rows 0 and H), which have no cell on one side."""
+        lat = np.radians(self.lat_edges())
+        dlon = 2.0 * np.pi / self.width
+        dlat = np.radians(180.0 / (self.height - 1))
+        length = radius * dlon * np.cos(lat)
+        distance = np.full(self.height + 1, radius * dlat)
+        length[[0, -1]] = 0.0
+        distance[[0, -1]] = 0.0
+        return length[:, None], distance[:, None]
+
     def new_east_flux(self, fill_value: float = 0.0) -> np.ndarray:
         """Flux crossing east-west cell boundaries, shape (H, W).
 

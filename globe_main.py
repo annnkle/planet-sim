@@ -23,6 +23,7 @@ from sim.model import (
     MIN_FRACTION,
     MONTH_NAMES,
     SECONDS_PER_DAY,
+    SOIL_CAPACITY_MM,
     calendar,
     ice_fraction,
     normalize_composition,
@@ -50,6 +51,8 @@ MONTH = 7  # July snapshot; the dataset is monthly, real-data mode just fixes on
 EARTH_TILT_DEG = 23.44  # globe lean shown in Real Data mode
 
 SIM_STYLE = ("inferno", 220.0, 310.0)
+RAIN_STYLE = ("YlGnBu", 0.0, 10.0)  # mm/day
+RAIN_LEGEND = {"title": "Rain, month mean (mm/day)", "ticks": [(v, f"{v:g}") for v in (0, 2, 4, 6, 8, 10)]}
 # Fixed (not auto-scaled) so layers/years stay comparable, and anomaly is zero-centered on the
 # diverging colormap's white midpoint -- the whole point of an anomaly map.
 REAL_DATA_STYLE = {
@@ -67,13 +70,16 @@ def month_substeps(grid, terrain, state):
     state.tick. A single end-of-month snapshot is always the same UTC time, which freezes half the
     planet at night; the day mean shows every tile on equal terms."""
     day_sum = grid.new_field()
+    rain_sum = grid.new_field()
     first_of_last_day = SUBSTEPS_PER_TICK - SUBSTEPS_PER_DAY
     for k in range(SUBSTEPS_PER_TICK):
         step(grid, terrain, state, DT)
+        rain_sum += state["precipitation"]
         if k >= first_of_last_day:
             day_sum += state["temperature"]
         yield
     state["temperature_day_mean"] = day_sum / SUBSTEPS_PER_DAY
+    state["precipitation_month_mean"] = rain_sum / SUBSTEPS_PER_TICK  # kg/(m^2 s) over the month
     state.tick += 1  # one tick = one month
 
 
@@ -84,9 +90,11 @@ def advance_month(grid, terrain, state) -> None:
 
 
 # Fields copied into every timeline frame: what the globe and the tile info show, plus what a run
-# resumed from that frame needs (surface, air and smoothed surface temperature; ice cover and
-# albedo are recomputed from the last).
-RECORDED_FIELDS = ("temperature_day_mean", "temperature", "air_temperature", "temperature_smoothed")
+# resumed from that frame needs (surface, air and smoothed surface temperature, water vapour, soil
+# moisture; ice cover and albedo are recomputed from the smoothed temperature). ~5.4 MB per
+# simulated year.
+RECORDED_FIELDS = ("temperature_day_mean", "temperature", "air_temperature", "temperature_smoothed",
+                   "water_vapour", "precipitation_month_mean", "soil_moisture")
 
 
 class Run:
@@ -207,6 +215,11 @@ def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K")
         lines.append(f"Temp (day mean): {format_temp(sim_fields['temperature_day_mean'][i, j], native, unit)}")
         lines.append(f"Temp (12:00 UTC): {format_temp(sim_fields['temperature'][i, j], native, unit)}")
         lines.append(f"Air temp (12:00 UTC): {format_temp(sim_fields['air_temperature'][i, j], native, unit)}")
+        lines.append(f"Rain (month mean): {sim_fields['precipitation_month_mean'][i, j] * SECONDS_PER_DAY:.2f} mm/day")
+        lines.append(f"Water vapour: {sim_fields['water_vapour'][i, j]:.1f} kg/m^2")
+        if terrain.land_mask[i, j]:
+            soil = sim_fields["soil_moisture"][i, j]
+            lines.append(f"Soil moisture: {soil:.0f} mm ({soil / SOIL_CAPACITY_MM * 100:.0f}% full)")
         if not terrain.land_mask[i, j]:  # only water freezes over (no land ice without snowfall)
             ice = ice_fraction(sim_fields["temperature_smoothed"][i, j], terrain.land_mask[i, j])
             lines.append(f"Sea ice cover: {ice * 100:.0f}%")
@@ -266,6 +279,7 @@ def main():
 
     # The timeline starts with the initial state as frame 0 (month 0, before anything has run).
     state["temperature_day_mean"] = state["temperature"].copy()
+    state["precipitation_month_mean"] = grid.new_field(0.0)
     timeline = Timeline(RECORDED_FIELDS)
     timeline.record(state)
     state_at = 0  # index of the frame `state` is exactly at, or None (mid-run, or after a load)
@@ -283,8 +297,9 @@ def main():
     below_shared = viewer.layout_mark()  # Simulation and Real Data widgets share the space below here
 
     # --- Simulation widgets: settings for the next run in the panel, the timeline in the bottom bar ---
-    show_group = viewer.add_button_group("show", options=["temperature", "surface"], active="temperature",
+    show_group = viewer.add_button_group("show", options=["temperature", "surface", "rain"], active="temperature",
                                          label="Show", horizontal=True)
+    show_group.texts = {"temperature": "temp"}
     tab_group = viewer.add_button_group("tab", options=["planet", "atmosphere"], active="planet", label="Settings", horizontal=True)
     below_tabs = viewer.layout_mark()  # each tab's sliders start here
     irradiance_slider = viewer.add_slider(
@@ -364,11 +379,12 @@ def main():
             settings["surface_pressure_bar"] = pressure_slider.value
             sync_composition(settings, gas_sliders)
             state.params.update(settings)  # a run in progress picks up slider changes from its next sub-step
-            if shown_style != ("sim",):
-                cmap, vmin, vmax = SIM_STYLE
+            sim_style = RAIN_STYLE if show_group.active == "rain" else SIM_STYLE
+            if shown_style != ("sim", sim_style):
+                cmap, vmin, vmax = sim_style
                 viewer.set_cmap(cmap)
                 viewer.vmin, viewer.vmax = vmin, vmax
-                shown_style = ("sim",)
+                shown_style = ("sim", sim_style)
 
             # --- timeline input ---
             last = len(timeline) - 1
@@ -481,6 +497,8 @@ def main():
             sim_fields = frame.fields
             if show_group.active == "surface":
                 field = surface_rgb(terrain.land_mask, ice_fraction(sim_fields["temperature_smoothed"], terrain.land_mask))
+            elif show_group.active == "rain":
+                field = sim_fields["precipitation_month_mean"] * SECONDS_PER_DAY  # mm/day
             else:
                 field = sim_fields["temperature_day_mean"]
         else:
@@ -510,6 +528,8 @@ def main():
                 hud_lines.append(f"Greenhouse eps {frame.params['greenhouse_emissivity']:.3f}")
         if sim_mode and show_group.active == "surface":
             legend = SURFACE_LEGEND
+        elif sim_mode and show_group.active == "rain":
+            legend = RAIN_LEGEND
         else:
             legend = legend_for(sim_mode, layer_group.active, unit, viewer.vmin, viewer.vmax)
         viewer.draw(field, hud_text="\n".join(hud_lines) or None, legend=legend)
