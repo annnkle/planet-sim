@@ -26,6 +26,7 @@ from sim.model import (
     SOIL_CAPACITY_MM,
     calendar,
     ice_fraction,
+    surface_wind,
     normalize_composition,
     setup_world,
     step,
@@ -198,7 +199,13 @@ def legend_for(sim_mode: bool, layer: str, unit: str, vmin: float, vmax: float) 
     return {"title": f"{name} ({SYMBOL[unit]})", "ticks": legend_ticks(vmin, vmax, native, unit, diff)}
 
 
-def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K") -> list:
+def compass_from(u: float, v: float) -> str:
+    """8-point compass direction a wind (u eastward, v northward) blows from."""
+    angle = np.degrees(np.arctan2(-u, -v)) % 360.0  # bearing of the source, clockwise from north
+    return ("N", "NE", "E", "SE", "S", "SW", "W", "NW")[int((angle + 22.5) // 45.0) % 8]
+
+
+def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K", params=None) -> list:
     """Panel lines describing the clicked tile. Type is static terrain; temperature is whatever
     the globe is showing -- the sim's day-mean temperature (plus the instantaneous values at the
     end of the month), taken from sim_fields (the timeline frame on screen), or the selected
@@ -217,6 +224,9 @@ def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K")
         lines.append(f"Air temp (12:00 UTC): {format_temp(sim_fields['air_temperature'][i, j], native, unit)}")
         lines.append(f"Rain (month mean): {sim_fields['precipitation_month_mean'][i, j] * SECONDS_PER_DAY:.2f} mm/day")
         lines.append(f"Water vapour: {sim_fields['water_vapour'][i, j]:.1f} kg/m^2")
+        if params is not None and "itcz_lat" in params:
+            u, v = surface_wind((lat_lo + lat_hi) / 2, params["itcz_lat"])
+            lines.append(f"Wind: {float(np.hypot(u, v)):.1f} m/s from {compass_from(float(u), float(v))}")
         if terrain.land_mask[i, j]:
             soil = sim_fields["soil_moisture"][i, j]
             lines.append(f"Soil moisture: {soil:.0f} mm ({soil / SOIL_CAPACITY_MM * 100:.0f}% full)")
@@ -520,10 +530,12 @@ def main():
         unit = unit_group.active
         hud_lines = []
         if viewer.selected_cell is not None:
-            hud_lines += tile_info(grid, terrain, sim_fields, viewer.selected_cell, sim_mode, field, layer_group.active, unit)
+            hud_lines += tile_info(grid, terrain, sim_fields, viewer.selected_cell, sim_mode, field, layer_group.active, unit,
+                                   params=frame.params if sim_mode else None)
         if sim_mode:
             hud_lines.append(frame_date(frame))
             hud_lines.append(f"Sun over lat {frame.params['subsolar_lat']:+.1f}")
+            hud_lines.append(f"Rain belt at lat {frame.params.get('itcz_lat', 0.0):+.1f}")
             if "greenhouse_emissivity" in frame.params:  # set by step(); absent in frame 0
                 hud_lines.append(f"Greenhouse eps {frame.params['greenhouse_emissivity']:.3f}")
         if sim_mode and show_group.active == "surface":

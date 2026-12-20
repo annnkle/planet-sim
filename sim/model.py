@@ -1,5 +1,6 @@
 import numpy as np
 
+from planet_sim.advection import Advection
 from planet_sim.diffusion import ImplicitDiffusion
 from planet_sim.grid import Grid
 from planet_sim.state import State
@@ -129,6 +130,48 @@ RAIN_TIMESCALE_S = SECONDS_PER_DAY  # e-folding time for the excess above RAIN_R
 VAPOUR_DIFFUSIVITY = AIR_DIFFUSIVITY  # eddies mix vapour like heat, m^2/s
 
 
+# Prescribed surface winds: the three-cell circulation (Hadley, Ferrel, polar) as a function of
+# latitude, centred on a rain belt (the ITCZ) that follows the sun north and south over the year.
+# Not computed from pressure: a fixed pattern, so convergence into the rain belt and divergence
+# out of the subtropics -- which make rainforests and deserts -- exist without a dynamical core.
+# The ITCZ sits ITCZ_SWING x the solar declination from ITCZ_LAG_DAYS ago (Earth: ~0-10 N,
+# lagging the sun by a month or two). Latitudes are mapped so each hemisphere spans 0-90 from
+# the ITCZ to its pole, and the cells sit at 0-30, 30-60, 60-90 of that.
+ITCZ_SWING = 0.4
+ITCZ_LAG_DAYS = 30.0
+# Peak speeds per cell, m/s: (Hadley, Ferrel, polar). u > 0 westerly (eastward), v toward/away
+# from the ITCZ per the cell: trades blow toward it and from the east; mid-latitude westerlies
+# blow poleward; polar easterlies blow toward the equator.
+WIND_U_PEAK = (6.0, 8.0, 4.0)
+WIND_V_PEAK = (1.5, 0.5, 0.5)
+
+
+def itcz_latitude(params: dict) -> float:
+    """Latitude (degrees) of the rain belt the winds converge into, for the current sim time."""
+    day_of_year = (params["time_s"] / params["day_length_s"] - ITCZ_LAG_DAYS) % params["year_length_days"]
+    decl = subsolar_latitude(day_of_year, params["axial_tilt_deg"], params["vernal_equinox_day"], params["year_length_days"])
+    return ITCZ_SWING * decl
+
+
+def surface_wind(lat_deg: np.ndarray, itcz_lat: float) -> tuple:
+    """(u, v), m/s, eastward and northward surface wind at latitudes lat_deg (any shape).
+
+    x = latitude measured from the ITCZ, stretched to reach +-90 at the poles. Then
+      u = -U_cell sin(6|x|)   easterly trades (0-30), westerlies (30-60), polar easterlies (60-90)
+      v = -V_cell sin(6x)     toward the ITCZ in the Hadley and polar cells, poleward in Ferrel
+    sin(6x) is 0 at the cell boundaries and at the poles, so the wind is continuous and v = 0
+    at the poles."""
+    lat = np.asarray(lat_deg, dtype=float)
+    x = np.where(lat >= itcz_lat, (lat - itcz_lat) * 90.0 / (90.0 - itcz_lat), (lat - itcz_lat) * 90.0 / (90.0 + itcz_lat))
+    ax = np.abs(x)
+    cell = np.minimum((ax // 30.0).astype(int), 2)
+    U = np.asarray(WIND_U_PEAK)[cell]
+    V = np.asarray(WIND_V_PEAK)[cell]
+    u = -U * np.sin(np.radians(6.0 * ax))
+    v = -V * np.sin(np.radians(6.0 * x))
+    return u, v
+
+
 def saturation_specific_humidity(T: np.ndarray, pressure_pa: float) -> np.ndarray:
     """Saturation specific humidity, kg/kg, over water at temperature T (K) and air pressure
     pressure_pa: Bolton's (1980) fit to the Clausius-Clapeyron relation for the saturation
@@ -231,6 +274,7 @@ def setup_world(grid: Grid) -> tuple:
 
     state.params["subsolar_lon"] = 0.0  # degrees; the point directly under the sun right now
     state.params["subsolar_lat"] = 0.0  # degrees; set from the date and axial tilt by step()
+    state.params["itcz_lat"] = 0.0  # degrees; the rain belt the winds converge into, set by step()
     # how fast the subsolar point sweeps in longitude, per second of sim time (dt is in seconds)
     state.params["rotation_deg_per_s"] = 360.0 / SECONDS_PER_DAY
     # sim seconds since step() last applied horizontal transport (it runs once per interval)
@@ -245,8 +289,8 @@ def setup_world(grid: Grid) -> tuple:
 
 def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
     """One physics tick of dt seconds. Steps 1-6 and 8 update each column on its own; step 7
-    moves heat and water vapour between neighbouring columns of the air layer (once per
-    TRANSPORT_INTERVAL_S)."""
+    moves water vapour and air heat between columns: carried by the prescribed winds and mixed
+    by eddies, once per TRANSPORT_INTERVAL_S."""
     # 1. advance the clock and the sun. Longitude: the planet's spin, wrapped to (-180, 180] to
     # match Grid's convention. Latitude: the seasons -- the solar declination for today's date.
     p = state.params
@@ -415,6 +459,7 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
     # every sub-step and plenty for a process acting over days. The surface feels it through
     # step 5's exchange with the air. Fluxes are kept as W per edge on the grid's edge arrays
     # (east > 0 eastward, north > 0 northward), averaged over the interval.
+    p["itcz_lat"] = itcz_latitude(p)
     p["transport_elapsed_s"] = p.get("transport_elapsed_s", 0.0) + dt
     if p["transport_elapsed_s"] >= TRANSPORT_INTERVAL_S * (1.0 - 1e-9):
         interval = p["transport_elapsed_s"]
@@ -437,6 +482,29 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
             state["water_vapour"] = W_new
             state["vapour_flux_east"] = east
             state["vapour_flux_north"] = north
+
+            # The prescribed surface winds (surface_wind) carry water vapour both ways, and air
+            # heat east-west only, over the same interval. Flux form (planet_sim.advection):
+            # conserves both exactly, at any interval. Vapour piles up where the winds converge
+            # (the ITCZ, which rains it out) and thins where they diverge (the subtropics). Heat
+            # is left out of the north-south part: a converging wind would pile heat up the same
+            # way, while in reality the converging air rises and returns aloft -- the
+            # equator-to-pole heat the cells carry is left to the mixing above. East-west winds
+            # don't converge (u is uniform along a row), so carrying heat that way is safe: it
+            # brings ocean air onto west coasts in the westerlies. Fluxes per edge, averaged over
+            # the interval: vapour in kg/s, heat in W.
+            adv = state.cache.get("advection")
+            if adv is None:
+                adv = state.cache["advection"] = Advection(grid, PLANET_RADIUS_M)
+            u, _ = surface_wind(grid.latlon()[0][:, :1], p["itcz_lat"])
+            _, v = surface_wind(grid.lat_edges()[:, None], p["itcz_lat"])
+            W_new, east, north = adv.step(state["water_vapour"], u, v, interval)
+            state["water_vapour"] = W_new
+            state["vapour_wind_flux_east"] = east
+            state["vapour_wind_flux_north"] = north
+            Ta_new, east, _ = adv.step(state["air_temperature"], u, v, interval, zonal_only=True)
+            state["air_temperature"] = Ta_new
+            state["air_heat_wind_flux_east"] = east * C_uniform
 
     # 8. the smoothed surface temperature ice cover follows: an exponential moving average with
     # time constant ICE_RESPONSE_DAYS, updated exactly for any dt. At 10 days the day-night
