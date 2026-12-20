@@ -520,23 +520,26 @@ class GlobeViewer:
 
     SWATCH = 14
 
-    def _build_swatch_legend(self, title: str, swatches: list) -> pygame.Surface:
-        """One coloured square and label per entry, under a title."""
+    def _build_swatch_legend(self, title: str, swatches: list, columns: int = 1) -> pygame.Surface:
+        """One coloured square and label per entry, under a title, filled column by column."""
         pad, sw = self.LEGEND_PAD, self.SWATCH
         title_surf = self.font.render(title, True, (255, 255, 255))
         labels = [self.font.render(label, True, (230, 230, 230)) for _, label in swatches]
         row_h = max(sw, self.TEXT_LINE_H) + 4
-        w = max([pad + sw + 8 + s.get_width() + pad for s in labels] + [title_surf.get_width() + 2 * pad])
+        rows = max(1, -(-len(swatches) // columns))
+        col_w = max([sw + 8 + s.get_width() for s in labels] + [0]) + 12
+        w = max(pad + columns * col_w - 12 + pad, title_surf.get_width() + 2 * pad)
         top = pad + title_surf.get_height() + 8
-        h = top + len(swatches) * row_h - 4 + pad
+        h = top + (rows * row_h - 4 if swatches else -8) + pad
         surf = pygame.Surface((w, h), pygame.SRCALPHA)
         surf.fill(self.LEGEND_BG_COLOR)
         surf.blit(title_surf, (pad, pad))
         for k, ((color, _), label) in enumerate(zip(swatches, labels)):
-            y = top + k * row_h
-            pygame.draw.rect(surf, tuple(int(c) for c in color), (pad, y, sw, sw))
-            pygame.draw.rect(surf, (200, 200, 200), (pad, y, sw, sw), width=1)
-            surf.blit(label, (pad + sw + 8, y + (sw - label.get_height()) // 2))
+            x = pad + (k // rows) * col_w
+            y = top + (k % rows) * row_h
+            pygame.draw.rect(surf, tuple(int(c) for c in color), (x, y, sw, sw))
+            pygame.draw.rect(surf, (200, 200, 200), (x, y, sw, sw), width=1)
+            surf.blit(label, (x + sw + 8, y + (sw - label.get_height()) // 2))
         return surf
 
     def _draw_legend(self, legend: dict) -> None:
@@ -544,12 +547,12 @@ class GlobeViewer:
         {"title": str, "swatches": [((r, g, b), label), ...]}. Rebuilt only when it or the color
         scale changes; drawn in the 3D viewport's bottom-right corner."""
         if "swatches" in legend:
-            key = (legend["title"], tuple((tuple(c), l) for c, l in legend["swatches"]))
+            key = (legend["title"], tuple((tuple(c), l) for c, l in legend["swatches"]), legend.get("columns", 1))
         else:
             key = (legend["title"], tuple(legend["ticks"]), self.vmin, self.vmax, id(self.lut))
         if key != self._legend_key:
             if "swatches" in legend:
-                surf = self._build_swatch_legend(legend["title"], legend["swatches"])
+                surf = self._build_swatch_legend(legend["title"], legend["swatches"], legend.get("columns", 1))
             else:
                 surf = self._build_legend(legend["title"], legend["ticks"])
             self._upload_overlay(self.legend_texture_id, surf)

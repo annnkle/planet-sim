@@ -34,6 +34,7 @@ from sim.model import (
 from reference_data.climate_data import BerkeleyEarthTemperature
 from planet_sim.grid import Grid
 from planet_sim.globe_viewer import GlobeViewer
+from planet_sim import koppen
 from planet_sim.timeline import Timeline
 from planet_sim.ui import Button, ButtonGroup, Scrubber, Slider
 from planet_sim.units import SYMBOL, UNITS, format_temp, legend_ticks
@@ -72,15 +73,18 @@ def month_substeps(grid, terrain, state):
     planet at night; the day mean shows every tile on equal terms."""
     day_sum = grid.new_field()
     rain_sum = grid.new_field()
+    temp_sum = grid.new_field()
     first_of_last_day = SUBSTEPS_PER_TICK - SUBSTEPS_PER_DAY
     for k in range(SUBSTEPS_PER_TICK):
         step(grid, terrain, state, DT)
         rain_sum += state["precipitation"]
+        temp_sum += state["temperature"]
         if k >= first_of_last_day:
             day_sum += state["temperature"]
         yield
     state["temperature_day_mean"] = day_sum / SUBSTEPS_PER_DAY
     state["precipitation_month_mean"] = rain_sum / SUBSTEPS_PER_TICK  # kg/(m^2 s) over the month
+    state["temperature_month_mean"] = temp_sum / SUBSTEPS_PER_TICK  # K, surface, over the month
     state.tick += 1  # one tick = one month
 
 
@@ -92,10 +96,10 @@ def advance_month(grid, terrain, state) -> None:
 
 # Fields copied into every timeline frame: what the globe and the tile info show, plus what a run
 # resumed from that frame needs (surface, air and smoothed surface temperature, water vapour, soil
-# moisture; ice cover and albedo are recomputed from the smoothed temperature). ~5.4 MB per
-# simulated year.
+# moisture; ice cover and albedo are recomputed from the smoothed temperature), and the monthly
+# means the Köppen layer needs. ~6.2 MB per simulated year.
 RECORDED_FIELDS = ("temperature_day_mean", "temperature", "air_temperature", "temperature_smoothed",
-                   "water_vapour", "precipitation_month_mean", "soil_moisture")
+                   "water_vapour", "precipitation_month_mean", "soil_moisture", "temperature_month_mean")
 
 
 class Run:
@@ -199,13 +203,36 @@ def legend_for(sim_mode: bool, layer: str, unit: str, vmin: float, vmax: float) 
     return {"title": f"{name} ({SYMBOL[unit]})", "ticks": legend_ticks(vmin, vmax, native, unit, diff)}
 
 
+def koppen_classes(timeline, index: int, grid, land_mask):
+    """Köppen class per tile (planet_sim.koppen indices) from the 12 months ending at timeline
+    frame `index`, or None before 12 months exist. A month's summer/winter is the hemisphere the
+    sun was over at mid-month (the mean of its start and end subsolar latitude)."""
+    if index < 12:
+        return None
+    window = [timeline[k] for k in range(index - 11, index + 1)]
+    T = np.stack([f.fields["temperature_month_mean"] for f in window]) - 273.15
+    P = np.stack([f.fields["precipitation_month_mean"] for f in window]) * SECONDS_PER_DAY * DAYS_PER_MONTH
+    sun = np.array([0.5 * (timeline[k - 1].params["subsolar_lat"] + timeline[k].params["subsolar_lat"])
+                    for k in range(index - 11, index + 1)])
+    north = grid.latlon()[0][:, :1] >= 0.0  # (H, 1)
+    summer = np.where(north[None], sun[:, None, None] > 0.0, sun[:, None, None] < 0.0)  # (12, H, 1)
+    return koppen.classify(T, P, land_mask, summer)
+
+
+def koppen_legend(classes) -> dict:
+    """Swatches for the classes on the map, in the standard order."""
+    present = sorted(set(np.unique(classes)) - {koppen.NO_CLASS})
+    swatches = [(koppen.CLASSES[koppen.CODES[i]][1], koppen.CODES[i]) for i in present]  # names: tile info
+    return {"title": "Köppen, last 12 months", "swatches": swatches, "columns": -(-len(swatches) // 8)}
+
+
 def compass_from(u: float, v: float) -> str:
     """8-point compass direction a wind (u eastward, v northward) blows from."""
     angle = np.degrees(np.arctan2(-u, -v)) % 360.0  # bearing of the source, clockwise from north
     return ("N", "NE", "E", "SE", "S", "SW", "W", "NW")[int((angle + 22.5) // 45.0) % 8]
 
 
-def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K", params=None) -> list:
+def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K", params=None, climate=None) -> list:
     """Panel lines describing the clicked tile. Type is static terrain; temperature is whatever
     the globe is showing -- the sim's day-mean temperature (plus the instantaneous values at the
     end of the month), taken from sim_fields (the timeline frame on screen), or the selected
@@ -227,6 +254,9 @@ def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K",
         if params is not None and "itcz_lat" in params:
             u, v = surface_wind((lat_lo + lat_hi) / 2, params["itcz_lat"])
             lines.append(f"Wind: {float(np.hypot(u, v)):.1f} m/s from {compass_from(float(u), float(v))}")
+        if terrain.land_mask[i, j] and climate is not None:
+            code = koppen.CODES[climate[i, j]]
+            lines.append(f"Köppen: {code} ({koppen.CLASSES[code][0]})")
         if terrain.land_mask[i, j]:
             soil = sim_fields["soil_moisture"][i, j]
             lines.append(f"Soil moisture: {soil:.0f} mm ({soil / SOIL_CAPACITY_MM * 100:.0f}% full)")
@@ -290,6 +320,7 @@ def main():
     # The timeline starts with the initial state as frame 0 (month 0, before anything has run).
     state["temperature_day_mean"] = state["temperature"].copy()
     state["precipitation_month_mean"] = grid.new_field(0.0)
+    state["temperature_month_mean"] = state["temperature"].copy()
     timeline = Timeline(RECORDED_FIELDS)
     timeline.record(state)
     state_at = 0  # index of the frame `state` is exactly at, or None (mid-run, or after a load)
@@ -307,9 +338,10 @@ def main():
     below_shared = viewer.layout_mark()  # Simulation and Real Data widgets share the space below here
 
     # --- Simulation widgets: settings for the next run in the panel, the timeline in the bottom bar ---
-    show_group = viewer.add_button_group("show", options=["temperature", "surface", "rain"], active="temperature",
+    show_group = viewer.add_button_group("show", options=["temperature", "surface", "rain", "koppen"], active="temperature",
                                          label="Show", horizontal=True)
-    show_group.texts = {"temperature": "temp"}
+    show_group.texts = {"temperature": "temp", "surface": "ice", "koppen": "Köppen"}
+    climate_cache = (None, None)  # (key of the 12 frames used, classes)
     tab_group = viewer.add_button_group("tab", options=["planet", "atmosphere"], active="planet", label="Settings", horizontal=True)
     below_tabs = viewer.layout_mark()  # each tab's sliders start here
     irradiance_slider = viewer.add_slider(
@@ -511,7 +543,15 @@ def main():
                 field = sim_fields["precipitation_month_mean"] * SECONDS_PER_DAY  # mm/day
             else:
                 field = sim_fields["temperature_day_mean"]
+            key = tuple(id(timeline[k]) for k in range(max(0, view - 12), view + 1))
+            if climate_cache[0] != key:
+                climate_cache = (key, koppen_classes(timeline, view, grid, terrain.land_mask))
+            climate = climate_cache[1]
+            if show_group.active == "koppen":
+                # before 12 months exist: plain land and water
+                field = koppen.to_rgb(climate) if climate is not None else surface_rgb(terrain.land_mask, np.zeros(grid.shape()))
         else:
+            climate = None
             viewer.axis_tilt_deg = EARTH_TILT_DEG  # the real data is Earth's
             layer = layer_group.active
             if shown_style != ("real", layer):
@@ -531,7 +571,7 @@ def main():
         hud_lines = []
         if viewer.selected_cell is not None:
             hud_lines += tile_info(grid, terrain, sim_fields, viewer.selected_cell, sim_mode, field, layer_group.active, unit,
-                                   params=frame.params if sim_mode else None)
+                                   params=frame.params if sim_mode else None, climate=climate)
         if sim_mode:
             hud_lines.append(frame_date(frame))
             hud_lines.append(f"Sun over lat {frame.params['subsolar_lat']:+.1f}")
@@ -542,6 +582,8 @@ def main():
             legend = SURFACE_LEGEND
         elif sim_mode and show_group.active == "rain":
             legend = RAIN_LEGEND
+        elif sim_mode and show_group.active == "koppen":
+            legend = koppen_legend(climate) if climate is not None else {"title": "Köppen: needs 12 months", "swatches": []}
         else:
             legend = legend_for(sim_mode, layer_group.active, unit, viewer.vmin, viewer.vmax)
         viewer.draw(field, hud_text="\n".join(hud_lines) or None, legend=legend)
