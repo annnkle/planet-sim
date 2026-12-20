@@ -26,6 +26,7 @@ from sim.model import (
     SOIL_CAPACITY_MM,
     calendar,
     ice_fraction,
+    local_air_temperature,
     surface_wind,
     normalize_composition,
     setup_world,
@@ -245,10 +246,13 @@ def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K",
         f"Lat {(lat_lo + lat_hi) / 2:+.1f}, lon {(lon_lo + lon_hi) / 2:+.1f}",
         f"Type: {'land' if terrain.land_mask[i, j] else 'water'}",
     ]
+    if terrain.land_mask[i, j]:
+        lines.append(f"Elevation: {terrain.elevation[i, j]:.0f} m")
     if sim_mode:
         lines.append(f"Temp (day mean): {format_temp(sim_fields['temperature_day_mean'][i, j], native, unit)}")
         lines.append(f"Temp (12:00 UTC): {format_temp(sim_fields['temperature'][i, j], native, unit)}")
-        lines.append(f"Air temp (12:00 UTC): {format_temp(sim_fields['air_temperature'][i, j], native, unit)}")
+        air_local = local_air_temperature(sim_fields["air_temperature"][i, j], terrain.elevation[i, j])
+        lines.append(f"Air temp (12:00 UTC): {format_temp(air_local, native, unit)}")
         lines.append(f"Rain (month mean): {sim_fields['precipitation_month_mean'][i, j] * SECONDS_PER_DAY:.2f} mm/day")
         lines.append(f"Water vapour: {sim_fields['water_vapour'][i, j]:.1f} kg/m^2")
         if params is not None and "itcz_lat" in params:

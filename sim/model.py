@@ -22,8 +22,8 @@ def update_air_heat_capacity(grid: Grid, state: State) -> None:
 
     The column's mass per m^2 is surface pressure / g (hydrostatic: the weight of the air above
     is what the pressure holds up), so C_air = cp * p / g -- about 1.04e7 at 1.013 bar, ~50x the
-    land value. Uniform for now; becomes per-tile once surface pressure varies (e.g. with
-    elevation). Called from step() too, so the pressure slider takes effect immediately.
+    land value. Uniform: the sea-level column everywhere, even over high ground (see
+    LAPSE_RATE_K_PER_M). Called from step() too, so the pressure slider takes effect immediately.
     Note: at 0 bar it is 0 -- anything that later divides by it must handle the airless case.
     """
     column_mass = state.params["surface_pressure_bar"] * PA_PER_BAR / GRAVITY  # kg/m^2
@@ -78,11 +78,12 @@ EARTH_FRACTIONS = normalize_composition(EARTH_COMPOSITION)
 GREENHOUSE_SHARE = {"H2O": 0.65, "CO2": 0.30, "CH4": 0.05}  # rough split of Earth's clear-sky greenhouse
 LOG_SATURATION = 10.0  # f(r) = ln(1 + b r) / ln(1 + b): ~linear for traces, logarithmic for large r
 # Calibrated so Earth's composition gives an annual global-mean surface temperature of ~288 K in
-# this model (eps = 0.72), with the sensible heat exchange, lapse-rate offset, sea-ice albedo,
-# air heat transport and water cycle (soil moisture included) below (sea ice on ~6.5% of the
-# surface vs Earth's ~5%). Lower than the textbook one-layer 0.78 because there are no clouds,
-# so the planet reflects less sunlight. Recalibrate if the constants below change.
-TAU_EARTH = 1.28
+# this model (eps = 0.75 at sea level), with the sensible heat exchange, lapse-rate offset,
+# sea-ice albedo, air heat transport, water cycle (soil moisture included), winds and elevation
+# below (sea ice on ~6% of the surface vs Earth's ~5%). Lower than the textbook one-layer 0.78
+# because there are no clouds, so the planet reflects less sunlight. Recalibrate if the
+# constants below change.
+TAU_EARTH = 1.388
 # Ground-air sensible heat exchange coefficient at Earth's surface pressure, W/(m^2 K): the
 # typical bulk value rho * cp * C_H * U (~1.2 kg/m3 * 1004 J/kg/K * ~1.3e-3 * ~10 m/s ~ 15).
 # Scaled by pressure / Earth's in step(), since it is proportional to air density.
@@ -128,6 +129,24 @@ SOIL_CAPACITY_MM = 150.0  # water a land tile's soil holds, kg/m^2 (= mm); the b
 SOIL_WET = 0.75  # soil evaporates freely above this fraction of capacity, proportionally less below
 RAIN_TIMESCALE_S = SECONDS_PER_DAY  # e-folding time for the excess above RAIN_RH to rain out
 VAPOUR_DIFFUSIVITY = AIR_DIFFUSIVITY  # eddies mix vapour like heat, m^2/s
+
+
+# Elevation (terrain.elevation, m; land only). The air layer's temperature Ta is the near-surface
+# air reduced to sea level, so the mixing and winds of step 7 compare like with like and don't
+# carry heat uphill. The air actually touching a tile's ground is colder by the lapse rate,
+#   T_local = Ta - LAPSE_RATE_K_PER_M * elevation,
+# and that is what the ground exchanges heat with (step 5), feels as back-radiation (step 4) and
+# rains out at (step 6, so moist air climbing onto high ground loses its water). A high tile also
+# has less air above it, p = p_surface * exp(-elevation / SCALE_HEIGHT_M), and its greenhouse
+# optical depth shrinks in proportion. The air's heat capacity stays the sea-level column's
+# everywhere (the transport solvers assume one value).
+LAPSE_RATE_K_PER_M = 6.5e-3  # standard atmosphere
+SCALE_HEIGHT_M = 8000.0
+
+
+def local_air_temperature(air_temperature: np.ndarray, elevation: np.ndarray) -> np.ndarray:
+    """Temperature of the air at the ground (K), from the sea-level-reduced air temperature."""
+    return air_temperature - LAPSE_RATE_K_PER_M * elevation
 
 
 # Prescribed surface winds: the three-cell circulation (Hadley, Ferrel, polar) as a function of
@@ -335,13 +354,24 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
     # The offset is what keeps a greenhouse when step 5 pulls Ta toward Ts: an air layer as warm
     # as the ground, radiating at its own temperature, would trap nothing.
     # eps = 0 (or no air) leaves exactly the airless surface balance.
-    eps = greenhouse_emissivity(p)
-    p["greenhouse_emissivity"] = eps
+    # Elevation: eps is the sea-level column's; a tile at height z has optical depth
+    # tau * exp(-z / H), so eps_z = 1 - (1 - eps)^exp(-z/H), and the air radiating down to it is
+    # the local air, Ta - lapse * z. The top still radiates at Ta - offset (the emission level is
+    # set by the whole atmosphere, not by the ground under it).
+    eps0 = greenhouse_emissivity(p)
+    p["greenhouse_emissivity"] = eps0
+    elevation = terrain.elevation
+    key = ("eps_elevation", eps0, id(elevation))
+    if state.cache.get("eps_key") != key:
+        state.cache["eps"] = -np.expm1(np.log1p(-min(eps0, 1.0 - 1e-15)) * np.exp(-elevation / SCALE_HEIGHT_M))
+        state.cache["eps_key"] = key
+    eps = state.cache["eps"]
     Ts = state["temperature"]
     Ta = state["air_temperature"]
+    T_local = local_air_temperature(Ta, elevation)
     T_top = np.maximum(Ta - LAPSE_OFFSET_K, 0.0)  # temperature the air radiates to space at
     surface_emit = STEFAN_BOLTZMANN * np.square(np.square(Ts))  # sigma Ts^4 (T^4 as squares: ~15x faster)
-    air_down = eps * STEFAN_BOLTZMANN * np.square(np.square(Ta))  # to the surface
+    air_down = eps * STEFAN_BOLTZMANN * np.square(np.square(T_local))  # to the surface
     air_up = eps * STEFAN_BOLTZMANN * np.square(np.square(T_top))  # to space
     state["outgoing_longwave"] = (1.0 - eps) * surface_emit + air_up  # W/m^2 leaving to space (diagnostic)
     surface_net = state["energy"] + air_down - surface_emit
@@ -360,9 +390,9 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
     Ta3 = Ta * Ta * Ta  # ~10x faster than Ta**3
     air_rate = np.divide(8.0 * eps * STEFAN_BOLTZMANN * Ta3 * dt, C_air, out=np.full_like(C_air, np.inf), where=C_air > 0)
     stepped = Ta + np.divide(air_net * dt, C_air, out=np.zeros_like(C_air), where=C_air > 0)
-    state["air_temperature"] = np.where(air_rate > 1.0, Ts * 2.0**-0.25, stepped)
+    state["air_temperature"] = np.where(air_rate > 1.0, Ts * 2.0**-0.25 + LAPSE_RATE_K_PER_M * elevation, stepped)
 
-    # 5. sensible heat: direct ground<->air exchange (conduction + convection), H = k (Ts - Ta),
+    # 5. sensible heat: direct ground<->air exchange (conduction + convection), H = k (Ts - T_local),
     # W/m^2, positive when the ground warms the air. k scales with air density, i.e. with
     # pressure, so an airless planet has none. A forward step would be unstable on land (land's
     # stability number with k ~ 15 is ~2.2 at 6 h), so the exchange is applied exactly: on its
@@ -382,13 +412,14 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
             state.cache["exchange"] = (np.exp(-k * (1.0 / Cs + 1.0 / C_air) * dt), w, Cs * w / dt)
             state.cache["exchange_key"] = key
         decay, w, flux_coeff = state.cache["exchange"]
-        D = Ts - Ta
+        D = Ts - local_air_temperature(Ta, elevation)  # the gap to the air at the ground
         dD = D - D * decay  # how much the gap closes this step
-        # Equivalent to Ts_new = (Cs Ts + Ca Ta + Ca D_new) / (Cs + Ca): conserves Cs*Ts + Ca*Ta.
+        # Equivalent to Ts_new = (Cs Ts + Ca Ta + Ca D_new) / (Cs + Ca): conserves Cs*Ts + Ca*Ta
+        # (the lapse shift is a constant per tile, so it moves with Ta).
         Ts_new = Ts - w * dD
         state["sensible_heat_flux"] = flux_coeff * dD  # mean H over this step, W/m^2
         state["temperature"] = Ts_new
-        state["air_temperature"] = Ts_new - (D - dD)
+        state["air_temperature"] = Ts_new - (D - dD) + LAPSE_RATE_K_PER_M * elevation
     else:
         state["sensible_heat_flux"] = grid.new_field(0.0)
 
@@ -430,7 +461,7 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
         Ts = Ts - LATENT_HEAT_J_PER_KG * evap * dt / Cs
         soil = soil - np.where(land, evap * dt, 0.0)
 
-        excess = np.maximum(vapour - RAIN_RH * vapour_capacity(Ta, p_pa), 0.0)
+        excess = np.maximum(vapour - RAIN_RH * vapour_capacity(local_air_temperature(Ta, elevation), p_pa), 0.0)
         rain = excess * (1.0 - np.exp(-dt / RAIN_TIMESCALE_S))  # kg/m^2 this step
         vapour = vapour - rain
         Ta = Ta + LATENT_HEAT_J_PER_KG * rain / C_air
