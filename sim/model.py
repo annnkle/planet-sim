@@ -76,10 +76,11 @@ EARTH_FRACTIONS = normalize_composition(EARTH_COMPOSITION)
 GREENHOUSE_SHARE = {"H2O": 0.65, "CO2": 0.30, "CH4": 0.05}  # rough split of Earth's clear-sky greenhouse
 LOG_SATURATION = 10.0  # f(r) = ln(1 + b r) / ln(1 + b): ~linear for traces, logarithmic for large r
 # Calibrated so Earth's composition gives an annual global-mean surface temperature of ~288 K in
-# this model (eps = 0.65), with the sensible heat exchange and lapse-rate offset below. Lower
-# than the textbook one-layer 0.78 because this model has no clouds: its albedo is ~0.13 rather
-# than Earth's ~0.3, so less greenhouse is needed. Recalibrate if the constants below change.
-TAU_EARTH = 1.055
+# this model (eps = 0.79, close to the textbook one-layer 0.78), with the sensible heat
+# exchange, lapse-rate offset and sea-ice albedo below (mean albedo ~0.20, sea ice on ~14% of
+# the surface vs Earth's ~7%: with no heat transport between tiles, polar seas freeze more).
+# Recalibrate if the constants below change.
+TAU_EARTH = 1.556
 # Ground-air sensible heat exchange coefficient at Earth's surface pressure, W/(m^2 K): the
 # typical bulk value rho * cp * C_H * U (~1.2 kg/m3 * 1004 J/kg/K * ~1.3e-3 * ~10 m/s ~ 15).
 # Scaled by pressure / Earth's in step(), since it is proportional to air density.
@@ -88,6 +89,23 @@ SENSIBLE_HEAT_K_EARTH = 15.0
 # ~6.5 K/km lapse rate times an emission height of ~5 km is ~30 K. Fixed for now; a thicker or
 # more opaque atmosphere would really emit from higher up (larger offset).
 LAPSE_OFFSET_K = 30.0
+
+# Ice-albedo feedback, sea ice only. Cover rises linearly from none at ICE_T_NONE to full at
+# ICE_T_FULL (smoothed surface temperature, K); a ramp rather than a switch at freezing, so
+# cover changes gradually and a tile doesn't flip between bright and dark. Land gets no ice:
+# land ice needs snowfall, and there is no water cycle yet -- with ice on any cold land, winter
+# froze the subtropical deserts and their albedo kept them frozen all year.
+ICE_ALBEDO = 0.6  # sea ice ~0.5-0.7
+ICE_T_NONE = 273.15
+ICE_T_FULL = 263.15
+ICE_RESPONSE_DAYS = 10.0  # time constant of the smoothed temperature ice cover follows
+
+
+def ice_fraction(temperature_smoothed: np.ndarray, land_mask: np.ndarray) -> np.ndarray:
+    """Ice cover, 0..1, for a smoothed surface temperature field (K): sea ice on water tiles,
+    always 0 on land."""
+    cover = np.clip((ICE_T_NONE - temperature_smoothed) / (ICE_T_NONE - ICE_T_FULL), 0.0, 1.0)
+    return np.where(land_mask, 0.0, cover)
 
 
 def greenhouse_emissivity(params: dict) -> float:
@@ -135,7 +153,11 @@ def setup_world(grid: Grid) -> tuple:
     # Air temperature, K: one well-mixed layer per column above each tile, separate from the
     # surface. Starts equal to it; not used by step() yet.
     state.add_field("air_temperature", fill_value=288.0)
-    state["albedo"] = np.where(terrain.land_mask, 0.3, 0.06)
+    # Albedo of ice-free ground / sea; step() blends it toward ICE_ALBEDO by ice cover each step.
+    state["bare_albedo"] = np.where(terrain.land_mask, 0.3, 0.06)
+    # Surface temperature smoothed over ICE_RESPONSE_DAYS: what ice cover follows, so it tracks
+    # the weather and seasons but not the day-night swing. Part of the state a run resumes from.
+    state.add_field("temperature_smoothed", fill_value=288.0)
 
     state.params["irradiance"] = 1361.0  # W/m^2, solar constant -- also wired to a UI slider
     state.params["axial_tilt_deg"] = 23.44  # degrees, Earth's obliquity -- wired to a UI slider
@@ -195,8 +217,13 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
     cos_zenith = np.sin(lat) * np.sin(decl) + np.cos(lat) * np.cos(decl) * cos_dlon
     state["solar_flux"] = state.params["irradiance"] * np.clip(cos_zenith, 0.0, None)
 
-    # 3. albedo is the reflected fraction (land 0.3, water 0.06 -- water reflects less, absorbs
-    # more), so the absorbed fraction is (1 - albedo), not albedo itself.
+    # 3. albedo is the reflected fraction, so the absorbed fraction is (1 - albedo). Bare land
+    # reflects 0.3 and open water 0.06 (water reflects less, absorbs more); sea ice blends
+    # water's toward ICE_ALBEDO -- the ice-albedo feedback.
+    ice = ice_fraction(state["temperature_smoothed"], terrain.land_mask)
+    state["ice_fraction"] = ice  # diagnostic: 0 = ice-free, 1 = fully covered
+    bare = state["bare_albedo"]
+    state["albedo"] = bare + ice * (ICE_ALBEDO - bare)
     state["energy"] = (1.0 - state["albedo"]) * state["solar_flux"]
 
     # 4. one-layer greenhouse, per column. The air is transparent to sunlight (all of step 3's
@@ -266,3 +293,10 @@ def step(grid: Grid, terrain: Terrain, state: State, dt: float) -> None:
         state["air_temperature"] = Ts_new - (D - dD)
     else:
         state["sensible_heat_flux"] = grid.new_field(0.0)
+
+    # 6. the smoothed surface temperature ice cover follows: an exponential moving average with
+    # time constant ICE_RESPONSE_DAYS, updated exactly for any dt. At 10 days the day-night
+    # swing reaches it at ~2% of its amplitude, so ice doesn't flicker on and off each day.
+    keep = np.exp(-dt / (ICE_RESPONSE_DAYS * SECONDS_PER_DAY))
+    Tm = state["temperature_smoothed"]
+    state["temperature_smoothed"] = state["temperature"] + keep * (Tm - state["temperature"])

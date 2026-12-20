@@ -235,6 +235,8 @@ class GlobeViewer:
         self.lut = _build_lut(cmap)
 
     def _field_to_rgb(self, field: np.ndarray) -> np.ndarray:
+        if field.ndim == 3:  # already colours, (H, W, 3) uint8: drawn as-is, no colormap or land tint
+            return self._lighten_hovered(field.astype(np.uint8))  # astype copies
         missing = np.isnan(field)
         vmin = self.vmin if self.vmin is not None else float(np.nanmin(field))
         vmax = self.vmax if self.vmax is not None else float(np.nanmax(field))
@@ -248,6 +250,10 @@ class GlobeViewer:
             rgb = rgb.copy()
             tint = np.array([0, 40, 0], dtype=np.int16)
             rgb[self.land_mask] = np.clip(rgb[self.land_mask].astype(np.int16) + tint, 0, 255).astype(np.uint8)
+        return self._lighten_hovered(rgb)
+
+    def _lighten_hovered(self, rgb: np.ndarray) -> np.ndarray:
+        """Modifies rgb in place (pass a copy) and returns it."""
         if self.hovered_cell is not None:
             # light up: blend the hovered texel toward white; with GL_NEAREST that's exactly its tile
             i, j = self.hovered_cell
@@ -512,12 +518,40 @@ class GlobeViewer:
             surf.blit(label_surf, (pad + bar_w + 8, y - label_surf.get_height() // 2))
         return surf
 
+    SWATCH = 14
+
+    def _build_swatch_legend(self, title: str, swatches: list) -> pygame.Surface:
+        """One coloured square and label per entry, under a title."""
+        pad, sw = self.LEGEND_PAD, self.SWATCH
+        title_surf = self.font.render(title, True, (255, 255, 255))
+        labels = [self.font.render(label, True, (230, 230, 230)) for _, label in swatches]
+        row_h = max(sw, self.TEXT_LINE_H) + 4
+        w = max([pad + sw + 8 + s.get_width() + pad for s in labels] + [title_surf.get_width() + 2 * pad])
+        top = pad + title_surf.get_height() + 8
+        h = top + len(swatches) * row_h - 4 + pad
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        surf.fill(self.LEGEND_BG_COLOR)
+        surf.blit(title_surf, (pad, pad))
+        for k, ((color, _), label) in enumerate(zip(swatches, labels)):
+            y = top + k * row_h
+            pygame.draw.rect(surf, tuple(int(c) for c in color), (pad, y, sw, sw))
+            pygame.draw.rect(surf, (200, 200, 200), (pad, y, sw, sw), width=1)
+            surf.blit(label, (pad + sw + 8, y + (sw - label.get_height()) // 2))
+        return surf
+
     def _draw_legend(self, legend: dict) -> None:
-        """legend = {"title": str, "ticks": [(native_value, label), ...]}. Rebuilt only when it or
-        the color scale changes; drawn in the 3D viewport's bottom-right corner."""
-        key = (legend["title"], tuple(legend["ticks"]), self.vmin, self.vmax, id(self.lut))
+        """legend = {"title": str, "ticks": [(native_value, label), ...]} or
+        {"title": str, "swatches": [((r, g, b), label), ...]}. Rebuilt only when it or the color
+        scale changes; drawn in the 3D viewport's bottom-right corner."""
+        if "swatches" in legend:
+            key = (legend["title"], tuple((tuple(c), l) for c, l in legend["swatches"]))
+        else:
+            key = (legend["title"], tuple(legend["ticks"]), self.vmin, self.vmax, id(self.lut))
         if key != self._legend_key:
-            surf = self._build_legend(legend["title"], legend["ticks"])
+            if "swatches" in legend:
+                surf = self._build_swatch_legend(legend["title"], legend["swatches"])
+            else:
+                surf = self._build_legend(legend["title"], legend["ticks"])
             self._upload_overlay(self.legend_texture_id, surf)
             self._legend_size = surf.get_size()
             self._legend_key = key
@@ -526,16 +560,19 @@ class GlobeViewer:
         self._draw_overlay(self.legend_texture_id, x0, self.bar_height + self.LEGEND_MARGIN, w, h)
 
     def draw(self, field: np.ndarray, hud_text: Optional[str] = None, legend: Optional[dict] = None) -> None:
-        """Render one frame. hud_text (newline-separated) is shown in a box at the viewport's
-        top-left. legend, if given, is {"title": str, "ticks": [(native_value, label)]}:
-        the caller decides units and labels, the viewer places ticks on its own vmin..vmax scale."""
+        """Render one frame. field is either values, (H, W), coloured through the colormap over
+        vmin..vmax, or ready-made colours, (H, W, 3) uint8, drawn as they are. hud_text
+        (newline-separated) is shown in a box at the viewport's top-left. legend, if given, is
+        {"title": str, "ticks": [(native_value, label)]} -- the caller decides units and labels,
+        the viewer places ticks on its own vmin..vmax scale -- or, for colours,
+        {"title": str, "swatches": [((r, g, b), label)]}."""
         self._update_texture(field)
         total_w = self.viewport_w + self.panel_width
         glViewport(0, 0, total_w, self.viewport_h)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
 
         self._draw_globe()
-        if legend is not None and self.vmin is not None and self.vmax is not None:
+        if legend is not None and ("swatches" in legend or (self.vmin is not None and self.vmax is not None)):
             self._draw_legend(legend)
         if hud_text:
             self._draw_info(hud_text)

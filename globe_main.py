@@ -24,6 +24,7 @@ from sim.model import (
     MONTH_NAMES,
     SECONDS_PER_DAY,
     calendar,
+    ice_fraction,
     normalize_composition,
     setup_world,
     step,
@@ -83,8 +84,9 @@ def advance_month(grid, terrain, state) -> None:
 
 
 # Fields copied into every timeline frame: what the globe and the tile info show, plus what a run
-# resumed from that frame needs (surface and air temperature).
-RECORDED_FIELDS = ("temperature_day_mean", "temperature", "air_temperature")
+# resumed from that frame needs (surface, air and smoothed surface temperature; ice cover and
+# albedo are recomputed from the last).
+RECORDED_FIELDS = ("temperature_day_mean", "temperature", "air_temperature", "temperature_smoothed")
 
 
 class Run:
@@ -156,6 +158,23 @@ def sync_composition(params: dict, gas_sliders: dict) -> None:
         gas_sliders[g].value = x
 
 
+LAND_COLOR = np.array([62, 140, 62], dtype=np.float32)
+WATER_COLOR = np.array([38, 92, 170], dtype=np.float32)
+ICE_COLOR = np.array([240, 244, 250], dtype=np.float32)
+SURFACE_LEGEND = {
+    "title": "Surface",
+    "swatches": [(LAND_COLOR, "Land"), (WATER_COLOR, "Water"), (ICE_COLOR, "Sea ice (paler = partial)")],
+}
+
+
+def surface_rgb(land_mask: np.ndarray, ice: np.ndarray) -> np.ndarray:
+    """(H, W, 3) uint8 map: land green, water blue, each blended toward white by its ice cover
+    (0..1), so partly frozen tiles show as pale versions of their colour."""
+    base = np.where(land_mask[..., None], LAND_COLOR, WATER_COLOR)
+    rgb = base + ice[..., None] * (ICE_COLOR - base)
+    return np.rint(rgb).astype(np.uint8)
+
+
 def field_units(sim_mode: bool, layer: str) -> tuple:
     """(native unit, is a difference) of the field on the globe: the sim works in K; the Berkeley
     Earth layers are in C, and the anomaly layer is a difference from the baseline."""
@@ -188,6 +207,9 @@ def tile_info(grid, terrain, sim_fields, cell, sim_mode, field, layer, unit="K")
         lines.append(f"Temp (day mean): {format_temp(sim_fields['temperature_day_mean'][i, j], native, unit)}")
         lines.append(f"Temp (12:00 UTC): {format_temp(sim_fields['temperature'][i, j], native, unit)}")
         lines.append(f"Air temp (12:00 UTC): {format_temp(sim_fields['air_temperature'][i, j], native, unit)}")
+        if not terrain.land_mask[i, j]:  # only water freezes over (no land ice without snowfall)
+            ice = ice_fraction(sim_fields["temperature_smoothed"][i, j], terrain.land_mask[i, j])
+            lines.append(f"Sea ice cover: {ice * 100:.0f}%")
     else:
         value = field[i, j]
         label = "Temperature" if layer == "nominal" else f"Temp {layer}"
@@ -261,6 +283,8 @@ def main():
     below_shared = viewer.layout_mark()  # Simulation and Real Data widgets share the space below here
 
     # --- Simulation widgets: settings for the next run in the panel, the timeline in the bottom bar ---
+    show_group = viewer.add_button_group("show", options=["temperature", "surface"], active="temperature",
+                                         label="Show", horizontal=True)
     tab_group = viewer.add_button_group("tab", options=["planet", "atmosphere"], active="planet", label="Settings", horizontal=True)
     below_tabs = viewer.layout_mark()  # each tab's sliders start here
     irradiance_slider = viewer.add_slider(
@@ -325,6 +349,7 @@ def main():
 
         sim_mode = mode_group.active == "simulation"
         viewer.bar_visible = sim_mode
+        show_group.visible = sim_mode
         tab_group.visible = sim_mode
         for s in planet_sliders:
             s.visible = sim_mode and tab_group.active == "planet"
@@ -454,7 +479,10 @@ def main():
 
             viewer.axis_tilt_deg = frame.params["axial_tilt_deg"]
             sim_fields = frame.fields
-            field = sim_fields["temperature_day_mean"]
+            if show_group.active == "surface":
+                field = surface_rgb(terrain.land_mask, ice_fraction(sim_fields["temperature_smoothed"], terrain.land_mask))
+            else:
+                field = sim_fields["temperature_day_mean"]
         else:
             viewer.axis_tilt_deg = EARTH_TILT_DEG  # the real data is Earth's
             layer = layer_group.active
@@ -480,7 +508,10 @@ def main():
             hud_lines.append(f"Sun over lat {frame.params['subsolar_lat']:+.1f}")
             if "greenhouse_emissivity" in frame.params:  # set by step(); absent in frame 0
                 hud_lines.append(f"Greenhouse eps {frame.params['greenhouse_emissivity']:.3f}")
-        legend = legend_for(sim_mode, layer_group.active, unit, viewer.vmin, viewer.vmax)
+        if sim_mode and show_group.active == "surface":
+            legend = SURFACE_LEGEND
+        else:
+            legend = legend_for(sim_mode, layer_group.active, unit, viewer.vmin, viewer.vmax)
         viewer.draw(field, hud_text="\n".join(hud_lines) or None, legend=legend)
         viewer.tick(FPS)
 
