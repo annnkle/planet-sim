@@ -44,6 +44,34 @@ class Advection:
             q, north = self._meridional(q, v, dt)
         return q, east, north
 
+    def step2d(self, q: np.ndarray, u: np.ndarray, v: np.ndarray, dt: float):
+        """Advect q (H, W) by a wind that varies in both directions: u (H, W) on east edges, v
+        (H+1, W) on north edges (m/s). The row-mean of u is applied as the exact shift of
+        _zonal; what's left of u (u - row mean) by first-order upwind fluxes, sub-stepped so no
+        cell loses more than MAX_OUTFLOW_FRACTION of its content per sub-step; then v as in
+        _meridional. Lie splitting, all in flux form: conserves q exactly. Returns (q_new,
+        east_flux, north_flux), fluxes averaged over dt."""
+        g = self.grid
+        u_mean = u.mean(axis=1, keepdims=True)
+        q, east = self._zonal(q, u_mean, dt)
+        q, east_dev = self._zonal_upwind(q, u - u_mean, dt)
+        q, north = self._meridional(q, v, dt)
+        return q, east + east_dev, north
+
+    def _zonal_upwind(self, q, u, dt):
+        uL = u * self.east_length  # m^2/s through each east edge
+        out_rate = (np.maximum(uL, 0.0) + np.maximum(-np.roll(uL, 1, axis=1), 0.0)) / self.area
+        n_sub = max(1, int(np.ceil(out_rate.max() * dt / MAX_OUTFLOW_FRACTION)))
+        h = dt / n_sub
+        pos, neg = np.maximum(uL, 0.0), np.minimum(uL, 0.0)
+        h_over_area = h / self.area
+        total = np.zeros_like(q)
+        for _ in range(n_sub):
+            flux = pos * q + neg * np.roll(q, -1, axis=1)  # upwind: this cell when eastward
+            q = q - h_over_area * (flux - np.roll(flux, 1, axis=1))
+            total += flux
+        return q, total / n_sub
+
     def _zonal(self, q, u, dt):
         """Shift each row by s = u dt / dx cells. With |s| = n + f (n whole cells), the shifted
         row is q_new[j] = (1 - f) q[j - n] + f q[j - n - 1] for s > 0 (mirrored for s < 0).
@@ -81,7 +109,7 @@ class Advection:
 
     def _meridional(self, q, v, dt):
         g = self.grid
-        vL = np.zeros_like(self.north_length)
+        vL = np.zeros(np.broadcast_shapes(v.shape, self.north_length.shape))  # (H+1, 1) or (H+1, W)
         vL[1:-1] = v[1:-1] * self.north_length[1:-1]  # m^2/s through each boundary; 0 at the poles
         # worst-case outflow rate as a fraction of content per second
         out_rate = (np.maximum(vL[1:], 0.0) + np.maximum(-vL[:-1], 0.0)) / self.area
